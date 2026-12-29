@@ -1,0 +1,58 @@
+[package]
+name = "warframe-eye-desktop"
+version = "1.0.0"
+description = "Warframe Eye — standalone open-source desktop assistant for Warframe Market"
+authors = ["Warframe Eye Contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "warframe_eye_desktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+keyring-core = "1.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[target.'cfg(not(windows))'.dependencies]
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
+image = { version = "0.25", default-features = false }
+pure-onnx-ocr = "0.3.2"
+windows = { version = "0.101", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

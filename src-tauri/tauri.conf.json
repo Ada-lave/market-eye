@@ -1,0 +1,83 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Warframe Eye",
+  "version": "1.0.0",
+  "identifier": "dev.adalave.warframe-eye",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Warframe Eye",
+        "width": 1240,
+        "height": 800,
+        "minWidth": 920,
+        "minHeight": 600,
+        "resizable": true
+      },
+      {
+        "label": "overlay",
+        "title": "Warframe Eye Overlay",
+        "url": "index.html#/overlay",
+        "width": 980,
+        "height": 210,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "toast",
+        "title": "Warframe Eye Notification",
+        "url": "index.html#/toast",
+        "width": 380,
+        "height": 340,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "visible": false,
+        "shadow": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "windows": {
+      "wix": {
+        "upgradeCode": "4b66109e-beaf-5383-83c0-a4a26fdb59d3"
+      }
+    },
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBBRjIyREVFRDU5RjNGNjQKUldSa1A1L1Y3aTN5Q29EN2d2QjMwRUpGQXdLc2lDa2VlMlQ5azZSWkR3MVJ4blBsTHhSNXh2QTIK",
+      "endpoints": [
+        "https://github.com/Ada-lave/market-eye/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint TypeScript and Svelte scripts
+        run: pnpm run lint:ts
+      - name: Check Svelte and TypeScript
+        run: pnpm run check
+      - name: Run desktop JS unit tests
+        run: |
+          node --experimental-strip-types tests/migrateStorage.mjs
+          node --experimental-strip-types tests/listingQueue.mjs
+          node --experimental-strip-types tests/inventory.mjs
+      - name: Build frontend bundle
+        run: pnpm run build
+      - name: Check whitespace and formatting
+        run: git diff --check
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Lint Rust with Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Check Rust and run Windows unit tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib

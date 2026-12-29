@@ -1,0 +1,89 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck Svelte frontend
+        run: pnpm run check
+
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        shell: pwsh
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+            const readSection = (prefix) => {
+              const idx = lines.findIndex((l) => l.startsWith(prefix));
+              if (idx === -1) return "";
+              const out = [];
+              for (let i = idx + 1; i < lines.length; i++) {
+                if (lines[i].startsWith("## ")) break;
+                out.push(lines[i]);
+              }
+              return out.join("\n").trim();
+            };
+            const body =
+              readSection(`## ${pkg.version} `) ||
+              readSection(`## ${pkg.version}`) ||
+              readSection("## Unreleased") ||
+              "Сборка Warframe Eye для Windows (NSIS, MSI).";
+            const delimiter = "WARFRAME_EYE_RELEASE_NOTES_EOF";
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `body<<${delimiter}\n${body}\n${delimiter}\n`
+            );
+          '
+
+      - name: Build and release Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: .
+          tagName: v__VERSION__
+          releaseName: "Warframe Eye v__VERSION__"
+          releaseBody: ${{ steps.changelog.outputs.body }}
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          args: "--bundles nsis,msi"
