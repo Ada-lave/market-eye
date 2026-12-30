@@ -14,8 +14,8 @@ export function migrateStorage(storage: Storage): void {
     let target: string;
     if (key.startsWith("market_eye_") && preferences.has(key.slice("market_eye_".length))) {
       target = key.replace("market_eye_", "warframe_eye_");
-    } else if (key.startsWith("market-eye.")) {
-      const suffix = key.slice("market-eye.".length);
+    } else if (key.startsWith("warframe-eye.")) {
+      const suffix = key.slice("warframe-eye.".length);
       if (!caches.has(suffix) && !/^inventory\.v1\.[1-9]\d*$/.test(suffix)) continue;
       target = "warframe-eye." + suffix;
     } else {

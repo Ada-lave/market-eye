@@ -1,12 +1,12 @@
 # Warframe Eye
 
-[![Latest Release](https://img.shields.io/github/v/release/Ada-lave/market-eye?display_name=tag&style=flat-square&color=d9a441)](https://github.com/Ada-lave/market-eye/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square)](https://github.com/Ada-lave/market-eye/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/Ada-lave/warframe-eye?display_name=tag&style=flat-square&color=d9a441)](https://github.com/Ada-lave/warframe-eye/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square)](https://github.com/Ada-lave/warframe-eye/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)](LICENSE)
 
 Десктопное приложение и оверлей для Warframe Market на Windows. По нажатию горячей клавиши считывает экран игры через OCR и показывает актуальные цены, дукаты, EV реликвий и состав Прайм-сетов. Работает локально на вашем ПК, без регистрации, сторонних серверов и телеметрии.
 
-**[Скачать установщик для Windows](https://github.com/Ada-lave/market-eye/releases/latest)** (`NSIS` / `MSI`)
+**[Скачать установщик для Windows](https://github.com/Ada-lave/warframe-eye/releases/latest)** (`NSIS` / `MSI`)
 
 ## Возможности
 
@@ -33,7 +33,7 @@
 
 ## Установка и запуск
 
-1. Скачайте установщик (`NSIS` или `MSI`) со страницы [релизов](https://github.com/Ada-lave/market-eye/releases/latest) и запустите Warframe Eye.
+1. Скачайте установщик (`NSIS` или `MSI`) со страницы [релизов](https://github.com/Ada-lave/warframe-eye/releases/latest) и запустите Warframe Eye.
 2. В настройках Warframe выберите режим экрана «В окне без рамки» (*Borderless Fullscreen*).
 3. Нажмите `F9` на наградах реликвий, `F10` в киоске дукатов или `F11` в консоли реликвий.
 

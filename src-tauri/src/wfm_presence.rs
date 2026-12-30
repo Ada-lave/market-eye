@@ -144,7 +144,7 @@ async fn run_presence_loop(
                 HeaderValue::from_static("https://warframe.market"),
             );
             if let Ok(ua) = HeaderValue::from_str(&format!(
-                "WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/market-eye)"
+                "WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/warframe-eye)"
             )) {
                 headers.insert(header::USER_AGENT, ua);
             }

@@ -5,8 +5,8 @@ const data = new Map([
   ["market_eye_server_url", "previous"],
   ["warframe_eye_server_url", "current"],
   ["market_eye_hotkey_settings", "{}"],
-  ["market-eye.inventory.v1.123", "first"],
-  ["market-eye.inventory.v1.456", "second"],
+  ["warframe-eye.inventory.v1.123", "first"],
+  ["warframe-eye.inventory.v1.456", "second"],
   ["market_eye_dev_token", "skip"],
 ]);
 const storage = {
@@ -22,7 +22,7 @@ assert.equal(data.get("warframe_eye_server_url"), "current");
 assert.equal(data.get("warframe_eye_hotkey_settings"), "{}");
 assert.equal(data.get("warframe-eye.inventory.v1.123"), "first");
 assert.equal(data.get("warframe-eye.inventory.v1.456"), "second");
-assert.equal(data.has("market-eye.inventory.v1.123"), false);
+assert.equal(data.has("warframe-eye.inventory.v1.123"), false);
 assert.equal(data.has("warframe_eye_dev_token"), false);
 data.set("market_eye_relic_history", "history");
 assert.throws(() => migrateStorage({ ...storage, setItem(key, value) {

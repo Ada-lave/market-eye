@@ -208,7 +208,7 @@ pub enum WfmError {
 impl Wfm {
     pub fn new(version: &str) -> Self {
         let mut headers = HeaderMap::new();
-        let ua = format!("WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/market-eye)");
+        let ua = format!("WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/warframe-eye)");
         if let Ok(value) = HeaderValue::from_str(&ua) {
             headers.insert(USER_AGENT, value);
         }
