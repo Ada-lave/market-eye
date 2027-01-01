@@ -25,6 +25,8 @@ import type {
   StatusToastPayload,
   ToastAlertSettings,
   WatchResponse,
+  WfmQueueStatusPayload,
+  WfmQueueUpdatedPayload,
 } from "./types";
 
 if (typeof window !== "undefined" && !isOverlayRoute() && !isToastRoute()) {
@@ -646,5 +648,23 @@ export async function listenDailyProgress(
   if (!isTauri()) return () => {};
   return await listen<DailyProgressPayload>("daily-progress", (event) => {
     onProgress(event.payload);
+  });
+}
+
+export async function listenWfmQueueStatus(
+  onStatus: (payload: WfmQueueStatusPayload) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return await listen<WfmQueueStatusPayload>("wfm-queue-status", (event) => {
+    onStatus(event.payload);
+  });
+}
+
+export async function listenWfmQueueUpdated(
+  onUpdated: (payload: WfmQueueUpdatedPayload) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return await listen<WfmQueueUpdatedPayload>("wfm-queue-updated", (event) => {
+    onUpdated(event.payload);
   });
 }

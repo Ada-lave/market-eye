@@ -5,11 +5,13 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::catalog::{
-    get_or_fetch_orders, get_or_fetch_statistics, min_ingame_sell_price, now_unix, stats_48h_median,
+    get_or_fetch_orders, get_or_fetch_statistics, now_unix, resolve_cached_valuation_price,
+    stats_48h_median, BACKFILL_STALE_SECS,
 };
 use crate::db::LocalDb;
 use crate::relics::{
-    build_normalized_item_map, intact_chance, resolve_drop_item, StoredDropReward,
+    build_normalized_item_map, ensure_relic_drops, intact_chance, resolve_drop_item,
+    StoredDropReward,
 };
 use crate::wfm::{Priority, Wfm};
 
@@ -51,9 +53,11 @@ pub struct StandingOffer {
     pub label: String,
     pub factions: Vec<String>,
     pub cost: i64,
-    pub price: f64,
-    pub volume: i64,
-    pub value: f64,
+    pub price: Option<f64>,
+    pub volume: Option<i64>,
+    pub value: Option<f64>,
+    pub price_status: String,
+    pub price_updated_at: Option<i64>,
     pub image_url: String,
 }
 
@@ -63,12 +67,18 @@ pub struct ArcanePack {
     pub ev: Option<f64>,
     pub coverage: f64,
     pub image_url: String,
+    pub backfill_slugs: Vec<String>,
+    pub all_slugs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AyaDrop {
+    pub slug: String,
+    pub is_forma: bool,
     pub label: String,
     pub price: Option<i64>,
+    pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub image_url: String,
 }
 
@@ -77,6 +87,8 @@ pub struct AyaRelic {
     pub slug: String,
     pub label: String,
     pub price: Option<i64>,
+    pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub ev: Option<f64>,
     pub drops: Vec<AyaDrop>,
     pub image_url: String,
@@ -267,49 +279,88 @@ pub async fn daily_compute(
     let mut done = 0usize;
     let emit_progress = |done: usize, total: usize| {
         if should_refresh && total > 0 {
-            let _ = app.emit_to("main", "daily-progress", DailyProgressPayload { done, total });
+            let _ = app.emit_to(
+                "main",
+                "daily-progress",
+                DailyProgressPayload { done, total },
+            );
         }
     };
 
     let mut standing = Vec::new();
     for (slug, cost, fs) in standing_entries {
         if let Some(item) = by_slug.get(slug.as_str()) {
-            let stats = get_or_fetch_statistics(
-                &db,
-                &wfm,
-                &slug,
-                DAILY_STATS_TTL_SECS,
-                should_refresh,
-                Priority::Normal,
-            )
-            .await;
-            if let Some(s) = stats {
-                if let Some((price, volume)) = stats_48h_median(&s, item.max_rank) {
-                    let label = if item.name_ru.is_empty() {
-                        item.name_en.clone()
-                    } else {
-                        item.name_ru.clone()
-                    };
-                    let value = ((price * 25_000.0 / cost as f64) * 100.0).round() / 100.0;
-                    standing.push(StandingOffer {
-                        slug,
-                        label,
-                        factions: fs,
-                        cost,
-                        price,
-                        volume,
-                        value,
-                        image_url: item.image_url.clone(),
-                    });
-                }
+            let label = if item.name_ru.is_empty() {
+                item.name_en.clone()
+            } else {
+                item.name_ru.clone()
+            };
+            if should_refresh {
+                let _ = get_or_fetch_statistics(
+                    &db,
+                    &wfm,
+                    &slug,
+                    DAILY_STATS_TTL_SECS,
+                    true,
+                    Priority::Normal,
+                )
+                .await;
             }
+            let entry = db
+                .get_price_cache(&format!("stats:{slug}"), 0)
+                .ok()
+                .flatten();
+            let (price, volume, value, price_status, price_updated_at) = if let Some(e) = entry {
+                let is_fresh = now - e.updated_at <= BACKFILL_STALE_SECS;
+                let parsed = serde_json::from_str::<Value>(&e.payload_json)
+                    .ok()
+                    .and_then(|s| stats_48h_median(&s, item.max_rank));
+                if let Some((p, vol)) = parsed {
+                    let val = ((p * 25_000.0 / cost as f64) * 100.0).round() / 100.0;
+                    (
+                        Some(p),
+                        Some(vol),
+                        Some(val),
+                        if is_fresh { "fresh" } else { "stale" }.to_string(),
+                        Some(e.updated_at),
+                    )
+                } else {
+                    (
+                        None,
+                        Some(0),
+                        None,
+                        if is_fresh { "no_sales" } else { "stale" }.to_string(),
+                        Some(e.updated_at),
+                    )
+                }
+            } else {
+                (None, None, None, "missing".to_string(), None)
+            };
+
+            standing.push(StandingOffer {
+                slug,
+                label,
+                factions: fs,
+                cost,
+                price,
+                volume,
+                value,
+                price_status,
+                price_updated_at,
+                image_url: item.image_url.clone(),
+            });
         }
         done += 1;
         if done.is_multiple_of(5) || done == total_tasks {
             emit_progress(done, total_tasks);
         }
     }
-    standing.sort_by(|a, b| b.value.total_cmp(&a.value));
+    standing.sort_by(|a, b| {
+        b.value
+            .unwrap_or(-1.0)
+            .total_cmp(&a.value.unwrap_or(-1.0))
+            .then_with(|| a.label.cmp(&b.label))
+    });
 
     let mut packs = Vec::with_capacity(PACK_WEIGHTS.len());
     for (key, weights) in PACK_WEIGHTS {
@@ -332,21 +383,40 @@ pub async fn daily_compute(
         }
 
         let mut prices = HashMap::new();
+        let mut backfill_set = HashSet::new();
+        let mut all_set = HashSet::new();
         for members in tiers.values() {
             for slug in members {
                 if let Some(item) = by_slug.get(slug.as_str()) {
-                    let stats = get_or_fetch_statistics(
-                        &db,
-                        &wfm,
-                        slug,
-                        DAILY_STATS_TTL_SECS,
-                        should_refresh,
-                        Priority::Normal,
-                    )
-                    .await;
-                    if let Some(s) = stats {
-                        if let Some((price, _)) = stats_48h_median(&s, item.max_rank) {
-                            prices.insert(slug.clone(), price);
+                    all_set.insert(slug.clone());
+                    if should_refresh {
+                        let _ = get_or_fetch_statistics(
+                            &db,
+                            &wfm,
+                            slug,
+                            DAILY_STATS_TTL_SECS,
+                            true,
+                            Priority::Normal,
+                        )
+                        .await;
+                    }
+                    let entry = db
+                        .get_price_cache(&format!("stats:{slug}"), 0)
+                        .ok()
+                        .flatten();
+                    match entry {
+                        Some(e) => {
+                            if now - e.updated_at > BACKFILL_STALE_SECS {
+                                backfill_set.insert(slug.clone());
+                            }
+                            if let Ok(s) = serde_json::from_str::<Value>(&e.payload_json) {
+                                if let Some((price, _)) = stats_48h_median(&s, item.max_rank) {
+                                    prices.insert(slug.clone(), price);
+                                }
+                            }
+                        }
+                        None => {
+                            backfill_set.insert(slug.clone());
                         }
                     }
                 }
@@ -357,20 +427,27 @@ pub async fn daily_compute(
             }
         }
 
+        let mut backfill_slugs: Vec<String> = backfill_set.into_iter().collect();
+        backfill_slugs.sort();
+        let mut all_slugs: Vec<String> = all_set.into_iter().collect();
+        all_slugs.sort();
         let (ev, coverage) = compute_pack_ev(tiers, *weights, &prices);
         packs.push(ArcanePack {
             key: (*key).to_string(),
             ev,
             coverage,
             image_url: pack_image,
+            backfill_slugs,
+            all_slugs,
         });
     }
-    packs.sort_by(|a, b| b.ev.unwrap_or(0.0).total_cmp(&a.ev.unwrap_or(0.0)));
+    packs.sort_by(|a, b| b.ev.unwrap_or(-1.0).total_cmp(&a.ev.unwrap_or(-1.0)));
 
     // Aya (Prime Resurgence / Varzia)
     let mut aya = Vec::new();
     let rotation = get_varzia_rotation(&db, &wfm, should_refresh, now).await;
     if rotation.expires > now && !rotation.refs.is_empty() {
+        let _ = ensure_relic_drops(&db, &wfm, false).await;
         let norm_map = build_normalized_item_map(&catalog);
         let drops_map: HashMap<String, Vec<StoredDropReward>> = db
             .list_relic_drops()?
@@ -391,44 +468,75 @@ pub async fn daily_compute(
             let mut drops = Vec::with_capacity(rewards.len());
 
             for reward in rewards {
-                let (item_opt, is_forma) = resolve_drop_item(&catalog, &norm_map, &reward.item_name);
-                let price = if is_forma {
-                    Some(0)
+                let (item_opt, is_forma) =
+                    resolve_drop_item(&catalog, &norm_map, &reward.item_name);
+                let (price, price_source, price_updated_at) = if is_forma {
+                    (Some(0), "forma".to_string(), Some(now))
                 } else if let Some(it) = item_opt {
-                    get_or_fetch_orders(
+                    if should_refresh {
+                        let _ = get_or_fetch_orders(
+                            &db,
+                            &wfm,
+                            &it.slug,
+                            AYA_ORDERS_TTL_SECS,
+                            true,
+                            Priority::Normal,
+                        )
+                        .await;
+                    }
+                    let info = resolve_cached_valuation_price(
                         &db,
-                        &wfm,
                         &it.slug,
+                        it.max_rank,
+                        false,
                         AYA_ORDERS_TTL_SECS,
-                        should_refresh,
-                        Priority::Normal,
-                    )
-                    .await
-                    .and_then(|(orders, _)| min_ingame_sell_price(&orders, false))
+                    );
+                    (info.platinum, info.price_source, info.price_updated_at)
                 } else {
-                    None
+                    (None, "none".to_string(), None)
                 };
                 match price {
                     Some(p) => value += p as f64 * intact_chance(&reward.rarity),
                     None => complete = false,
                 }
+                let drop_label = item_opt
+                    .map(|i| {
+                        if i.name_ru.is_empty() {
+                            i.name_en.clone()
+                        } else {
+                            i.name_ru.clone()
+                        }
+                    })
+                    .unwrap_or(reward.item_name);
                 drops.push(AyaDrop {
-                    label: reward.item_name,
+                    slug: item_opt.map(|i| i.slug.clone()).unwrap_or_default(),
+                    is_forma,
+                    label: drop_label,
                     price,
+                    price_source,
+                    price_updated_at,
                     image_url: item_opt.map(|i| i.image_url.clone()).unwrap_or_default(),
                 });
             }
 
-            let relic_price = get_or_fetch_orders(
+            if should_refresh {
+                let _ = get_or_fetch_orders(
+                    &db,
+                    &wfm,
+                    &relic.slug,
+                    AYA_ORDERS_TTL_SECS,
+                    true,
+                    Priority::Normal,
+                )
+                .await;
+            }
+            let relic_info = resolve_cached_valuation_price(
                 &db,
-                &wfm,
                 &relic.slug,
+                relic.max_rank,
+                true,
                 AYA_ORDERS_TTL_SECS,
-                should_refresh,
-                Priority::Normal,
-            )
-            .await
-            .and_then(|(orders, _)| min_ingame_sell_price(&orders, true));
+            );
 
             let label = if relic.name_ru.is_empty() {
                 relic.name_en.clone()
@@ -438,7 +546,9 @@ pub async fn daily_compute(
             aya.push(AyaRelic {
                 slug: relic.slug.clone(),
                 label,
-                price: relic_price,
+                price: relic_info.platinum,
+                price_source: relic_info.price_source,
+                price_updated_at: relic_info.price_updated_at,
                 ev: if complete {
                     Some((value * 100.0).round() / 100.0)
                 } else {

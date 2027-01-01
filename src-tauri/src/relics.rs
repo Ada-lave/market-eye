@@ -5,8 +5,8 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::catalog::{
-    get_or_fetch_orders, item_url, min_ingame_sell_price, now_unix, stats_48h_median,
-    get_or_fetch_statistics,
+    get_or_fetch_orders, get_or_fetch_statistics, item_url, min_ingame_sell_price, now_unix,
+    resolve_cached_valuation_price, stats_48h_median,
 };
 use crate::db::{CatalogItem, LocalDb, RelicDropRow};
 use crate::matcher::{is_forma_query, match_relic_item, normalize_relic_text};
@@ -146,6 +146,7 @@ pub struct UserRelicDropResponse {
     pub is_forma: bool,
     pub platinum: Option<i64>,
     pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub ducats: i64,
     pub vaulted: bool,
 }
@@ -161,6 +162,7 @@ pub struct UserRelicResponse {
     pub vaulted: bool,
     pub sealed_plat: Option<i64>,
     pub sealed_source: String,
+    pub sealed_updated_at: Option<i64>,
     pub ev_intact: Option<f64>,
     pub ev_radiant: Option<f64>,
     pub max_drop_plat: Option<i64>,
@@ -237,10 +239,7 @@ pub fn parse_relics_drop_payload(payload: &Value) -> Vec<ParsedRelicDrop> {
             if item_name.is_empty() {
                 continue;
             }
-            let chance = reward
-                .get("chance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let chance = reward.get("chance").and_then(|v| v.as_f64()).unwrap_or(0.0);
             rewards.push(StoredDropReward {
                 item_name: item_name.to_string(),
                 rarity: rarity_from_intact_chance(chance).to_string(),
@@ -369,13 +368,7 @@ pub fn parse_relic_query(raw: &str) -> Option<(String, String)> {
     // Free text with optional separators: "Лит A1", "Axi: S15", "Neo-O1", "Мезо А 1"
     let cleaned: String = text
         .chars()
-        .map(|c| {
-            if c.is_alphanumeric() {
-                c
-            } else {
-                ' '
-            }
-        })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     for (idx, tok) in tokens.iter().enumerate() {
@@ -520,23 +513,59 @@ async fn resolve_platinum_price(
     intact_only: bool,
     live_fetch: bool,
     priority: Priority,
-) -> (Option<i64>, String) {
+) -> (Option<i64>, String, Option<i64>) {
+    if !live_fetch {
+        let info = resolve_cached_valuation_price(
+            db,
+            &item.slug,
+            item.max_rank,
+            intact_only,
+            RELIC_ORDER_TTL_SECS,
+        );
+        return (info.platinum, info.price_source, info.price_updated_at);
+    }
+
     if let Some((orders, src)) =
-        get_or_fetch_orders(db, wfm, &item.slug, RELIC_ORDER_TTL_SECS, live_fetch, priority).await
+        get_or_fetch_orders(db, wfm, &item.slug, RELIC_ORDER_TTL_SECS, true, priority).await
     {
         if let Some(ask) = min_ingame_sell_price(&orders, intact_only) {
-            return (Some(ask), src.to_string());
+            let info = resolve_cached_valuation_price(
+                db,
+                &item.slug,
+                item.max_rank,
+                intact_only,
+                RELIC_ORDER_TTL_SECS,
+            );
+            return (Some(ask), src.to_string(), info.price_updated_at);
         }
     }
     if let Some(stats) =
-        get_or_fetch_statistics(db, wfm, &item.slug, RELIC_STATS_TTL_SECS, live_fetch, priority)
-            .await
+        get_or_fetch_statistics(db, wfm, &item.slug, RELIC_STATS_TTL_SECS, true, priority).await
     {
+        let info = resolve_cached_valuation_price(
+            db,
+            &item.slug,
+            item.max_rank,
+            intact_only,
+            RELIC_ORDER_TTL_SECS,
+        );
         if let Some((median, _)) = stats_48h_median(&stats, item.max_rank) {
-            return (Some(median.round() as i64), "stats_48h".to_string());
+            return (
+                Some((median.round() as i64).max(1)),
+                "stats_48h".to_string(),
+                info.price_updated_at,
+            );
         }
+        return (None, "no_sellers".to_string(), info.price_updated_at);
     }
-    (None, "none".to_string())
+    let info = resolve_cached_valuation_price(
+        db,
+        &item.slug,
+        item.max_rank,
+        intact_only,
+        RELIC_ORDER_TTL_SECS,
+    );
+    (info.platinum, info.price_source, info.price_updated_at)
 }
 
 async fn evaluate_one_user_relic(
@@ -553,21 +582,21 @@ async fn evaluate_one_user_relic(
     let (tier, code) = tier_code_from_slug(slug)?;
     let relic_item = catalog.iter().find(|i| i.slug == slug);
 
-    let (sealed_plat, sealed_source) = if let Some(item) = relic_item {
+    let (sealed_plat, sealed_source, sealed_updated_at) = if let Some(item) = relic_item {
         resolve_platinum_price(db, wfm, item, true, live_fetch, Priority::Normal).await
     } else {
-        (None, "none".to_string())
+        (None, "none".to_string(), None)
     };
 
     let mut rewards = Vec::with_capacity(stored_rewards.len());
     for sr in stored_rewards {
         let (item_opt, is_forma) = resolve_drop_item(catalog, norm_map, &sr.item_name);
-        let (plat, price_source) = if is_forma {
-            (Some(0), "forma".to_string())
+        let (plat, price_source, price_updated_at) = if is_forma {
+            (Some(0), "forma".to_string(), Some(now_unix()))
         } else if let Some(it) = item_opt {
             resolve_platinum_price(db, wfm, it, false, live_fetch, Priority::Normal).await
         } else {
-            (None, "none".to_string())
+            (None, "none".to_string(), None)
         };
 
         rewards.push(UserRelicDropResponse {
@@ -591,6 +620,7 @@ async fn evaluate_one_user_relic(
             is_forma,
             platinum: plat,
             price_source,
+            price_updated_at,
             ducats: item_opt.map(|i| i.ducats).unwrap_or(0),
             vaulted: item_opt.map(|i| i.vaulted).unwrap_or(false),
         });
@@ -614,6 +644,7 @@ async fn evaluate_one_user_relic(
         code,
         sealed_plat,
         sealed_source,
+        sealed_updated_at,
         ev_intact,
         ev_radiant,
         max_drop_plat,
@@ -682,7 +713,7 @@ pub async fn relics_evaluate(
             continue;
         };
 
-        let (platinum, price_source) =
+        let (platinum, price_source, _) =
             resolve_platinum_price(&db, &wfm, &item, false, fetch, Priority::High).await;
         let plat_per_100 = platinum.and_then(|p| {
             if item.ducats > 0 {
@@ -757,8 +788,8 @@ pub fn relics_search(
             let is_prime = it.ducats > 0
                 || it.tags.iter().any(|t| t.eq_ignore_ascii_case("prime"))
                 || it.slug.contains("prime");
-            let is_set = it.tags.iter().any(|t| t.eq_ignore_ascii_case("set"))
-                || it.slug.ends_with("_set");
+            let is_set =
+                it.tags.iter().any(|t| t.eq_ignore_ascii_case("set")) || it.slug.ends_with("_set");
             if !is_prime || is_set {
                 return false;
             }
@@ -868,9 +899,11 @@ pub async fn user_relics_evaluate(
     queries: Vec<String>,
     persist: Option<bool>,
     replace: Option<bool>,
+    live_fetch: Option<bool>,
 ) -> Result<UserRelicEvaluateResponse, String> {
     let should_persist = persist.unwrap_or(true);
     let should_replace = replace.unwrap_or(false);
+    let fetch_live = live_fetch.unwrap_or(false);
     let _ = ensure_relic_drops(&db, &wfm, false).await?;
 
     let now = now_unix();
@@ -912,7 +945,7 @@ pub async fn user_relics_evaluate(
     let mut relics = Vec::with_capacity(slugs.len());
     for slug in slugs {
         if let Some(ev) =
-            evaluate_one_user_relic(&db, &wfm, &catalog, &norm_map, &slug, true).await
+            evaluate_one_user_relic(&db, &wfm, &catalog, &norm_map, &slug, fetch_live).await
         {
             relics.push(ev);
         }
@@ -1015,6 +1048,7 @@ mod tests {
             is_forma: false,
             platinum: Some(plat),
             price_source: "live".to_string(),
+            price_updated_at: Some(1000),
             ducats: 0,
             vaulted: false,
         };
@@ -1032,7 +1066,10 @@ mod tests {
         assert!(ev_r.unwrap() > ev_i.unwrap());
         assert_eq!(recommend_relic(Some(5), ev_i, ev_r), "refine_radiant");
         assert_eq!(recommend_relic(Some(50), ev_i, ev_r), "sell_sealed");
-        assert_eq!(recommend_relic(Some(2), Some(10.0), Some(11.0)), "open_intact");
+        assert_eq!(
+            recommend_relic(Some(2), Some(10.0), Some(11.0)),
+            "open_intact"
+        );
         assert_eq!(recommend_relic(Some(5), None, None), "unknown");
     }
 }

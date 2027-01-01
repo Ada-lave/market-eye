@@ -5,8 +5,10 @@
   import { formatDate, formatSigned } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { WfmEnrichedOrder } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import Pagination from "./Pagination.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   type WfmSideFilter = "all" | "sell" | "buy";
   type WfmQuickFilter = "all" | "undercut" | "hidden";
@@ -24,6 +26,7 @@
   let openMenu = $state<RowMenuState | null>(null);
   let wfmPage = $state(1);
   let wfmPageSize = $state<number>(saved?.wfmPageSize ?? 20);
+  let frozenOrderIds = $state<string[] | null>(null);
 
   // WFM order edit modal
   let editingOrder = $state<WfmEnrichedOrder | null>(null);
@@ -86,7 +89,7 @@
     return next > order.platinum ? next : null;
   }
 
-  let visibleWfmOrders = $derived.by(() => {
+  let sortedWfmOrders = $derived.by(() => {
     const q = wfmQuery.trim().toLowerCase();
     const filtered = store.wfmOrders.filter((order) => {
       if (sideFilter !== "all" && order.type !== sideFilter) return false;
@@ -113,6 +116,10 @@
     });
   });
 
+  let visibleWfmOrders = $derived(
+    stabilizeOrderOnHover(sortedWfmOrders, (o) => o.id, frozenOrderIds),
+  );
+
   $effect(() => {
     void sideFilter;
     void quickFilter;
@@ -120,6 +127,7 @@
     void wfmQuery;
     wfmPage = 1;
     openMenu = null;
+    frozenOrderIds = null;
   });
 
   let pagedWfmOrders = $derived.by(() => {
@@ -152,8 +160,11 @@
   }
 
   onMount(() => {
+    void store.setActiveQueueScope("portfolio");
     if (store.wfmConnected && store.wfmOrders.length === 0 && !store.wfmLoading) {
       void store.refreshWfmOrders(true);
+    } else if (store.wfmOrders.length > 0) {
+      store.backfillPortfolioIfNeeded(false);
     }
   });
 
@@ -307,6 +318,8 @@
         <div class="wfm-error" style="margin-bottom: 12px;">{store.wfmError}</div>
       {/if}
 
+      <WfmQueueBar scope="portfolio" label="Загрузка цен конкурентов WFM" />
+
       <div class="row wrap" style="margin-bottom: 12px; gap: 8px;">
         <div class="segmented">
           <button
@@ -382,7 +395,17 @@
           {/if}
         </div>
       {:else}
-        <div class="table-box">
+        <div
+          class="table-box"
+          role="region"
+          aria-label="Таблица ордеров WFM"
+          onmouseenter={() => {
+            frozenOrderIds = sortedWfmOrders.map((o) => o.id);
+          }}
+          onmouseleave={() => {
+            frozenOrderIds = null;
+          }}
+        >
           <table>
             <thead>
               <tr>
@@ -398,6 +421,12 @@
                 {@const diff = marketRef !== null ? order.platinum - marketRef : null}
                 {@const busy = store.wfmMutatingId === order.id}
                 {@const beatPrice = quickBeatTarget(order)}
+                {@const isQueued = Boolean(order.slug && store.wfmQueuedSlugs.has(order.slug))}
+                {@const cellState = resolveCellPriceState({
+                  hasValue: marketRef !== null,
+                  priceUpdatedAt: order.price_updated_at,
+                  isQueued,
+                })}
                 <tr class:hidden-order={!order.visible}>
                   <td>
                     <div class="row wrap" style="gap: 6px;">
@@ -429,8 +458,10 @@
                     {/if}
                   </td>
                   <td class="num">
-                    {#if marketRef !== null}
-                      <div>
+                    {#if cellState === "loading"}
+                      <span class="cell-skeleton" title="В очереди на загрузку с Warframe Market"></span>
+                    {:else if marketRef !== null}
+                      <div class:stale-val={cellState === "refreshing_stale"}>
                         <span class="muted" style="font-size: 11px;">
                           {order.type === "sell" ? "мин. ask" : "макс. bid"}:
                         </span>
@@ -449,9 +480,19 @@
                             {formatSigned(diff)}
                           </span>
                         {/if}
+                        {#if cellState === "refreshing_stale"}
+                          <span
+                            class="mini-spin"
+                            class:paused={store.wfmQueue.paused}
+                            class:warn={store.wfmQueue.cooldown_secs > 0}
+                            title="Обновление устаревшей цены в очереди WFM"
+                          ></span>
+                        {/if}
                       </div>
+                    {:else if cellState === "empty_checked"}
+                      <span class="muted" style="font-size: 11px;">Нет в игре</span>
                     {:else}
-                      <span class="muted" style="font-size: 11px;">нет в кэше рынка</span>
+                      <span class="muted" style="font-size: 11px;">—</span>
                     {/if}
                   </td>
                   <td style="text-align: right;">

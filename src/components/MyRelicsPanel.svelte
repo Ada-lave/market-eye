@@ -3,9 +3,11 @@
   import { formatDate } from "../lib/format";
   import { formatHotkeyLabel, openExternalUrl } from "../lib/desktop";
   import { store } from "../lib/store.svelte";
-  import type { UserRelicSearchItemResponse } from "../lib/types";
+  import type { UserRelicResponse, UserRelicSearchItemResponse } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import Pagination from "./Pagination.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   const TIER_LABELS: Record<string, string> = {
     Lith: "Лит",
@@ -26,6 +28,14 @@
   let sortBy = $state<SortBy>(saved?.sortBy ?? "ev_radiant");
   let page = $state(1);
   let pageSize = $state<number>(saved?.pageSize ?? 20);
+  let frozenSlugs = $state<string[] | null>(null);
+
+  $effect(() => {
+    void store.setActiveQueueScope("relics");
+    if (store.userRelics.length > 0) {
+      store.backfillUserRelicsIfNeeded();
+    }
+  });
 
   let searchQuery = $state("");
   let searchResults = $state<UserRelicSearchItemResponse[]>([]);
@@ -77,7 +87,11 @@
     return `${TIER_LABELS[r.tier] ?? r.tier} ${r.code}`;
   }
 
-  const filteredRelics = $derived.by(() => {
+  function relicHasQueuedDrops(r: UserRelicResponse): boolean {
+    return r.rewards.some((d) => !d.is_forma && Boolean(d.slug) && store.wfmQueuedSlugs.has(d.slug));
+  }
+
+  const sortedRelics = $derived.by(() => {
     const list = store.userRelics.filter((r) => {
       if (tierFilter !== "all" && r.tier !== tierFilter) return false;
       if (vaultedOnly && !r.vaulted) return false;
@@ -103,11 +117,16 @@
     return sorted;
   });
 
+  const filteredRelics = $derived(
+    stabilizeOrderOnHover(sortedRelics, (r) => r.slug, frozenSlugs),
+  );
+
   $effect(() => {
     void tierFilter;
     void vaultedOnly;
     void sortBy;
     page = 1;
+    frozenSlugs = null;
   });
 
   const pagedRelics = $derived.by(() => {
@@ -182,10 +201,16 @@
 
     <button
       class="sm"
-      disabled={store.userRelicsEvaluating || store.userRelics.length === 0}
+      disabled={store.userRelicsEvaluating || Boolean(store.userRelicsPriceProgress) || store.userRelics.length === 0}
       onclick={() => void store.refreshUserRelicPrices()}
     >
-      {store.userRelicsEvaluating ? "Обновление…" : "Обновить цены"}
+      {#if store.userRelicsPriceProgress}
+        Цены: {store.userRelicsPriceProgress.done}/{store.userRelicsPriceProgress.total}
+      {:else if store.userRelicsEvaluating}
+        Обновление…
+      {:else}
+        Обновить цены
+      {/if}
     </button>
 
     {#if store.userRelics.length > 0}
@@ -198,28 +223,6 @@
       </button>
     {/if}
   </div>
-
-  {#if store.userRelicsPriceProgress}
-    {@const pct = Math.min(
-      100,
-      Math.round(
-        (store.userRelicsPriceProgress.done / Math.max(1, store.userRelicsPriceProgress.total)) *
-          100,
-      ),
-    )}
-    <div class="progress-wrap">
-      <div class="row" style="justify-content: space-between; font-size: 11px;">
-        <span class="muted">
-          Загрузка живых цен с Warframe Market: {store.userRelicsPriceProgress.done} /
-          {store.userRelicsPriceProgress.total}
-        </span>
-        <span class="mono">{pct}%</span>
-      </div>
-      <div class="progress-bar">
-        <div class="progress-fill" style={`width: ${pct}%`}></div>
-      </div>
-    </div>
-  {/if}
 
   <div class="row wrap filters-row">
     <div class="seg">
@@ -264,6 +267,8 @@
   </div>
 </div>
 
+<WfmQueueBar scope="relics" label="Загрузка цен реликвий и наград" />
+
 {#if store.userRelics.length === 0}
   <div class="panel empty-state">
     <div style="font-weight: 500; margin-bottom: 6px;">Список реликвий пуст</div>
@@ -275,7 +280,17 @@
   </div>
 {:else}
   <div class="my-relics-split">
-    <div class="panel table-panel">
+    <div
+      class="panel table-panel"
+      role="region"
+      aria-label="Таблица моих реликвий"
+      onmouseenter={() => {
+        frozenSlugs = sortedRelics.map((r) => r.slug);
+      }}
+      onmouseleave={() => {
+        frozenSlugs = null;
+      }}
+    >
       <table class="relics-table">
         <thead>
           <tr>
@@ -289,6 +304,14 @@
         </thead>
         <tbody>
           {#each pagedRelics as relic (relic.slug)}
+            {@const sealedQueued = store.wfmQueuedSlugs.has(relic.slug)}
+            {@const dropsQueued = relicHasQueuedDrops(relic)}
+            {@const sealedState = resolveCellPriceState({
+              hasValue: relic.sealed_plat !== null,
+              priceSource: relic.sealed_source,
+              priceUpdatedAt: relic.sealed_updated_at,
+              isQueued: sealedQueued,
+            })}
             <tr
               class:selected={selectedRelic?.slug === relic.slug}
               onclick={() => (store.selectedUserRelicSlug = relic.slug)}
@@ -302,16 +325,70 @@
                 </div>
               </td>
               <td class="num mono">
-                {relic.sealed_plat !== null ? `${relic.sealed_plat} пл.` : "—"}
+                {#if sealedState === "loading"}
+                  <span class="cell-skeleton sm"></span>
+                {:else if relic.sealed_plat !== null}
+                  <span class:stale-val={sealedState === "refreshing_stale"}>
+                    {relic.sealed_plat} пл.
+                    {#if relic.sealed_source === "stats_48h"}
+                      <span class="tag-48h">48ч</span>
+                    {/if}
+                    {#if sealedState === "refreshing_stale"}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </span>
+                {:else if sealedState === "empty_checked"}
+                  <span class="muted" style="font-size: 11px;">нет</span>
+                {:else}
+                  —
+                {/if}
               </td>
               <td class="num mono">
-                {relic.ev_intact !== null ? `${relic.ev_intact.toFixed(1)}` : "—"}
+                {#if relic.ev_intact === null && dropsQueued}
+                  <span class="cell-skeleton sm"></span>
+                {:else if relic.ev_intact !== null}
+                  <span class:stale-val={dropsQueued}>
+                    {relic.ev_intact.toFixed(1)}
+                    {#if dropsQueued}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </span>
+                {:else}
+                  —
+                {/if}
               </td>
               <td class="num mono" style="font-weight: 600;">
-                {relic.ev_radiant !== null ? `${relic.ev_radiant.toFixed(1)}` : "—"}
+                {#if relic.ev_radiant === null && dropsQueued}
+                  <span class="cell-skeleton sm"></span>
+                {:else if relic.ev_radiant !== null}
+                  <span class:stale-val={dropsQueued}>
+                    {relic.ev_radiant.toFixed(1)}
+                    {#if dropsQueued}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </span>
+                {:else}
+                  —
+                {/if}
               </td>
               <td class="num mono">
-                {relic.max_drop_plat !== null ? `${relic.max_drop_plat} пл.` : "—"}
+                {#if relic.max_drop_plat === null && dropsQueued}
+                  <span class="cell-skeleton sm"></span>
+                {:else}
+                  {relic.max_drop_plat !== null ? `${relic.max_drop_plat} пл.` : "—"}
+                {/if}
               </td>
               <td class="actions-cell">
                 <button
@@ -421,6 +498,12 @@
         {:else}
           <div class="drops-list">
             {#each selectedRelic.rewards as drop, idx (idx)}
+              {@const dropState = resolveCellPriceState({
+                hasValue: drop.is_forma || drop.platinum !== null,
+                priceSource: drop.price_source,
+                priceUpdatedAt: drop.price_updated_at,
+                isQueued: !drop.is_forma && Boolean(drop.slug) && store.wfmQueuedSlugs.has(drop.slug),
+              })}
               <div class={`drop-row rarity-${drop.rarity}`}>
                 <div class="drop-main">
                   <div class="row" style="gap: 6px;">
@@ -441,8 +524,24 @@
                   <span class="mono" style="font-weight: 600;">
                     {#if drop.is_forma}
                       Форма
+                    {:else if dropState === "loading"}
+                      <span class="cell-skeleton sm"></span>
                     {:else if drop.platinum !== null}
-                      {drop.platinum} пл.
+                      <span class:stale-val={dropState === "refreshing_stale"}>
+                        {drop.platinum} пл.
+                        {#if drop.price_source === "stats_48h"}
+                          <span class="tag-48h">48ч</span>
+                        {/if}
+                        {#if dropState === "refreshing_stale"}
+                          <span
+                            class="mini-spin"
+                            class:paused={store.wfmQueue.paused}
+                            class:warn={store.wfmQueue.cooldown_secs > 0}
+                          ></span>
+                        {/if}
+                      </span>
+                    {:else if dropState === "empty_checked"}
+                      <span class="muted" style="font-size: 11px;">Нет сделок</span>
                     {:else}
                       —
                     {/if}
@@ -511,25 +610,6 @@
 
   .suggestion-item:hover {
     background: var(--bg-hover);
-  }
-
-  .progress-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .progress-bar {
-    height: 5px;
-    border-radius: 999px;
-    background: var(--bg-subtle);
-    overflow: hidden;
-  }
-
-  .progress-fill {
-    height: 100%;
-    background: var(--accent);
-    transition: width 160ms ease;
   }
 
   .filters-row {

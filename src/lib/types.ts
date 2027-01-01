@@ -27,6 +27,7 @@ export interface CatalogLookupItemResponse {
   max_rank: number;
   market_ask: number | null;
   market_bid: number | null;
+  price_updated_at?: number | null;
 }
 
 export interface CatalogLookupResponse {
@@ -164,6 +165,7 @@ export interface InventoryItemResponse {
   quantity: number;
   platinum: number | null;
   price_source: string;
+  price_updated_at?: number | null;
   ducats: number;
   plat_per_100_ducats: number | null;
   vaulted: boolean;
@@ -193,6 +195,8 @@ export interface SetPartResponse {
   needed: number;
   owned: number;
   price: number | null;
+  price_source?: string;
+  price_updated_at?: number | null;
   image_url: string;
 }
 
@@ -206,6 +210,8 @@ export interface PrimeSetResponse {
   cost: number | null;
   separate: number | null;
   price: number | null;
+  price_source?: string;
+  price_updated_at?: number | null;
   delta: number | null;
 }
 
@@ -228,6 +234,7 @@ export interface WatchResponse {
   seller: string | null;
   whisper: string | null;
   image_url: string;
+  price_updated_at?: number | null;
 }
 
 export interface StandingOffer {
@@ -235,9 +242,11 @@ export interface StandingOffer {
   label: string;
   factions: string[];
   cost: number;
-  price: number;
-  volume: number;
-  value: number;
+  price: number | null;
+  volume: number | null;
+  value: number | null;
+  price_status: "fresh" | "stale" | "no_sales" | "missing" | string;
+  price_updated_at: number | null;
   image_url: string;
 }
 
@@ -246,11 +255,17 @@ export interface ArcanePack {
   ev: number | null;
   coverage: number;
   image_url: string;
+  backfill_slugs: string[];
+  all_slugs: string[];
 }
 
 export interface AyaDrop {
+  slug: string;
+  is_forma: boolean;
   label: string;
   price: number | null;
+  price_source: string;
+  price_updated_at: number | null;
   image_url: string;
 }
 
@@ -258,6 +273,8 @@ export interface AyaRelic {
   slug: string;
   label: string;
   price: number | null;
+  price_source: string;
+  price_updated_at: number | null;
   ev: number | null;
   drops: AyaDrop[];
   image_url: string;
@@ -351,6 +368,7 @@ export interface WfmEnrichedOrder extends WfmOrder {
   max_rank: number;
   market_ask: number | null;
   market_bid: number | null;
+  price_updated_at?: number | null;
 }
 
 export interface WfmCreateOrderInput {
@@ -402,6 +420,7 @@ export interface UserRelicDropResponse {
   is_forma: boolean;
   platinum: number | null;
   price_source: string;
+  price_updated_at?: number | null;
   ducats: number;
   vaulted: boolean;
 }
@@ -416,6 +435,7 @@ export interface UserRelicResponse {
   vaulted: boolean;
   sealed_plat: number | null;
   sealed_source: string;
+  sealed_updated_at?: number | null;
   ev_intact: number | null;
   ev_radiant: number | null;
   max_drop_plat: number | null;
@@ -444,4 +464,46 @@ export interface UserRelicEvaluateResponse {
   relics: UserRelicResponse[];
   unmatched: string[];
   evaluated_at: number;
+}
+
+export type WfmQueueKind = "orders" | "orders_48h" | "stats" | "set";
+export type WfmQueuePhase = "idle" | "running" | "cooldown" | "paused" | "done";
+
+export interface QueueItemSpec {
+  kind: WfmQueueKind;
+  slug: string;
+}
+
+export interface QueueScopeProgress {
+  scope: string;
+  done: number;
+  total: number;
+}
+
+export interface QueueOriginProgress {
+  origin: string;
+  done: number;
+  total: number;
+}
+
+export interface WfmQueueStatusPayload {
+  phase: WfmQueuePhase | string;
+  paused: boolean;
+  done: number;
+  total: number;
+  remaining: number;
+  eta_secs: number;
+  cooldown_secs: number;
+  active_scope: string;
+  current_slug: string | null;
+  current_label: string | null;
+  scopes: QueueScopeProgress[];
+  origins: QueueOriginProgress[];
+  queued_slugs: string[];
+}
+
+export interface WfmQueueUpdatedPayload {
+  slugs: string[];
+  scopes: string[];
+  completed_origins: string[];
 }

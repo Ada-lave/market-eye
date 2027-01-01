@@ -2,9 +2,11 @@
   import { copyToClipboard, openExternalUrl } from "../lib/desktop";
   import { store } from "../lib/store.svelte";
   import type { WatchItem, WatchResponse } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import ItemThumb from "./ItemThumb.svelte";
   import Pagination from "./Pagination.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   type Item = WatchItem;
   type Watch = WatchResponse;
@@ -26,6 +28,11 @@
   let tableQuery = $state("");
   let page = $state(1);
   let pageSize = $state(20);
+  let frozenWatchIds = $state<string[] | null>(null);
+
+  $effect(() => {
+    void store.setActiveQueueScope("watch");
+  });
 
   let editingId = $state<number | null>(null);
   let editPrice = $state(10);
@@ -51,7 +58,7 @@
     store.watchTriggeredCount = summary.hit;
   });
 
-  let filteredWatches = $derived.by(() => {
+  let sortedWatches = $derived.by(() => {
     const q = tableQuery.trim().toLowerCase();
     return watches
       .filter((w) => {
@@ -68,10 +75,15 @@
       .sort((a, b) => Number(isHit(b)) - Number(isHit(a)) || Number(b.enabled) - Number(a.enabled));
   });
 
+  let filteredWatches = $derived(
+    stabilizeOrderOnHover(sortedWatches, (w) => String(w.id), frozenWatchIds),
+  );
+
   $effect(() => {
     void filter;
     void tableQuery;
     page = 1;
+    frozenWatchIds = null;
   });
 
   let pagedWatches = $derived.by(() => {
@@ -113,6 +125,7 @@
         if (active) {
           watches = data;
           error = "";
+          store.backfillWatchlist(data, false);
         }
       } catch (err) {
         if (active) error = String(err);
@@ -313,21 +326,19 @@
 
     <button
       class="sm ghost"
-      disabled={busy || watches.length === 0}
-      onclick={async () => {
-        busy = true;
-        try {
-          watches = await store.client.watchCheckNow();
-          store.pushToast("Цены «Желаемого» проверены.");
-        } catch (err) {
-          error = String(err);
-        } finally {
-          busy = false;
-        }
+      disabled={busy || watches.length === 0 || Boolean(store.scopeProgress("watch"))}
+      onclick={() => {
+        store.backfillWatchlist(watches, true);
       }}
     >
       <Icon name="refresh" size={13} />
-      <span>Проверить сейчас</span>
+      <span>
+        {#if store.scopeProgress("watch")}
+          Проверка {store.scopeProgress("watch")!.done}/{store.scopeProgress("watch")!.total}…
+        {:else}
+          Проверить сейчас
+        {/if}
+      </span>
     </button>
 
     <div class="search-box" style="width: 240px;">
@@ -340,6 +351,8 @@
       />
     </div>
   </div>
+
+  <WfmQueueBar scope="watch" label="Проверка продавцов из списка желаемого" />
 
   {#if loading}
     <div class="skeleton-stack">
@@ -356,7 +369,17 @@
       {/if}
     </div>
   {:else}
-    <div class="table-box">
+    <div
+      class="table-box"
+      role="region"
+      aria-label="Список желаемого"
+      onmouseenter={() => {
+        frozenWatchIds = sortedWatches.map((w) => String(w.id));
+      }}
+      onmouseleave={() => {
+        frozenWatchIds = null;
+      }}
+    >
       <table>
         <thead>
           <tr>
@@ -370,6 +393,12 @@
         <tbody>
           {#each pagedWatches as w (w.id)}
             {@const hit = isHit(w)}
+            {@const isQueued = w.enabled && store.wfmQueuedSlugs.has(w.slug)}
+            {@const cellState = resolveCellPriceState({
+              hasValue: w.price !== null,
+              priceUpdatedAt: w.price_updated_at,
+              isQueued,
+            })}
             <tr class:hit-row={hit} class:paused-row={!w.enabled}>
               <td>
                 <div class="row" style="gap: 9px;">
@@ -419,20 +448,35 @@
               </td>
 
               <td class="num">
-                {#if w.price !== null}
-                  <div class={hit ? "positive" : ""} style="font-weight: 600;">
+                {#if cellState === "loading"}
+                  <span class="cell-skeleton"></span>
+                {:else if w.price !== null}
+                  <div
+                    class={hit ? "positive" : ""}
+                    class:stale-val={cellState === "refreshing_stale"}
+                    style="font-weight: 600;"
+                  >
                     {w.price} пл.
                     {#if w.price > w.max_price}
                       <span class="muted" style="font-weight: 400; font-size: 11px;">
                         (+{w.price - w.max_price})
                       </span>
                     {/if}
+                    {#if cellState === "refreshing_stale"}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
                   </div>
                   {#if w.seller}
                     <div class="muted" style="font-size: 11px;">{w.seller}</div>
                   {/if}
+                {:else if cellState === "empty_checked"}
+                  <span class="muted">Нет в игре</span>
                 {:else}
-                  <span class="muted">Нет предложений</span>
+                  <span class="muted">—</span>
                 {/if}
               </td>
 

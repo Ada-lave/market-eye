@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::catalog::{
-    get_or_fetch_orders, item_url, min_ingame_sell_price, now_unix, parse_wfm_catalog,
+    get_or_fetch_orders, get_or_fetch_statistics, item_url, min_ingame_sell_price, now_unix,
+    resolve_cached_valuation_price, stats_48h_median, CachedValuationPrice, BACKFILL_STALE_SECS,
 };
 use crate::db::{CatalogItem, LocalDb};
 use crate::matcher::{extract_quantity, match_relic_item};
+use crate::queue::{QueueItemSpec, WfmQueue};
 use crate::relics::InventoryClearResponse;
 use crate::wfm::{Priority, Wfm};
 
 const MAX_INVENTORY_QUERIES: usize = 60;
 const INV_ORDER_TTL_SECS: i64 = 10 * 60;
-const MAX_LAZY_SET_FETCHES: usize = 4;
+const INV_STATS_TTL_SECS: i64 = 4 * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventoryItemResponse {
@@ -26,6 +28,7 @@ pub struct InventoryItemResponse {
     pub quantity: i64,
     pub platinum: Option<i64>,
     pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub ducats: i64,
     pub plat_per_100_ducats: Option<f64>,
     pub vaulted: bool,
@@ -53,6 +56,8 @@ pub struct SetPartResponse {
     pub needed: i64,
     pub owned: i64,
     pub price: Option<i64>,
+    pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub image_url: String,
 }
 
@@ -67,6 +72,8 @@ pub struct PrimeSetResponse {
     pub cost: Option<i64>,
     pub separate: Option<i64>,
     pub price: Option<i64>,
+    pub price_source: String,
+    pub price_updated_at: Option<i64>,
     pub delta: Option<i64>,
 }
 
@@ -85,7 +92,14 @@ pub fn inventory_recommendation(
         None
     };
     if ducats <= 0 {
-        return (None, if plat >= min_plat_to_sell { "sell_plat" } else { "unknown" });
+        return (
+            None,
+            if plat >= min_plat_to_sell {
+                "sell_plat"
+            } else {
+                "unknown"
+            },
+        );
     }
     let ratio_val = ratio.unwrap_or(0.0);
     if plat >= min_plat_to_sell && ratio_val >= min_plat_per_100_ducats {
@@ -100,7 +114,7 @@ pub fn compute_prime_set_row(
     required: &BTreeMap<String, i64>,
     owned_map: &HashMap<String, i64>,
     by_slug: &HashMap<String, &CatalogItem>,
-    prices: &HashMap<String, i64>,
+    prices: &HashMap<String, CachedValuationPrice>,
 ) -> Option<PrimeSetResponse> {
     let total: i64 = required.values().sum();
     let mut have = 0_i64;
@@ -113,7 +127,8 @@ pub fn compute_prime_set_row(
     for (part_slug, &needed) in required {
         let owned = owned_map.get(part_slug).copied().unwrap_or(0).min(needed);
         have += owned;
-        let part_price = prices.get(part_slug).copied();
+        let part_info = prices.get(part_slug);
+        let part_price = part_info.and_then(|i| i.platinum);
         if needed > owned {
             match part_price {
                 Some(p) => cost += p * (needed - owned),
@@ -143,6 +158,10 @@ pub fn compute_prime_set_row(
             needed,
             owned,
             price: part_price,
+            price_source: part_info
+                .map(|i| i.price_source.clone())
+                .unwrap_or_else(|| "none".to_string()),
+            price_updated_at: part_info.and_then(|i| i.price_updated_at),
             image_url,
         });
     }
@@ -157,7 +176,8 @@ pub fn compute_prime_set_row(
     } else {
         None
     };
-    let set_price = prices.get(set_slug).copied();
+    let set_info = prices.get(set_slug);
+    let set_price = set_info.and_then(|i| i.platinum);
     let delta = match (set_price, separate_opt, cost_opt) {
         (Some(val), Some(sep), Some(c)) => Some(val - sep - c),
         _ => None,
@@ -185,6 +205,10 @@ pub fn compute_prime_set_row(
         cost: cost_opt,
         separate: separate_opt,
         price: set_price,
+        price_source: set_info
+            .map(|i| i.price_source.clone())
+            .unwrap_or_else(|| "none".to_string()),
+        price_updated_at: set_info.and_then(|i| i.price_updated_at),
         delta,
     })
 }
@@ -196,12 +220,17 @@ fn build_inventory_response_item(
     quantity: i64,
     platinum: Option<i64>,
     price_source: String,
+    price_updated_at: Option<i64>,
     confidence: f64,
     min_plat_to_sell: i64,
     min_plat_per_100_ducats: f64,
 ) -> InventoryItemResponse {
-    let (ratio, rec) =
-        inventory_recommendation(platinum, item.ducats, min_plat_to_sell, min_plat_per_100_ducats);
+    let (ratio, rec) = inventory_recommendation(
+        platinum,
+        item.ducats,
+        min_plat_to_sell,
+        min_plat_per_100_ducats,
+    );
     InventoryItemResponse {
         query,
         item_id: item.id.clone(),
@@ -212,6 +241,7 @@ fn build_inventory_response_item(
         quantity,
         platinum,
         price_source,
+        price_updated_at,
         ducats: item.ducats,
         plat_per_100_ducats: ratio,
         vaulted: item.vaulted,
@@ -232,17 +262,27 @@ pub fn inventory_list(db: State<'_, LocalDb>) -> Result<InventoryListResponse, S
         let Some(cat) = by_slug.get(row.slug.as_str()) else {
             continue;
         };
-        let src = if row.platinum.is_some() {
-            "cache"
-        } else {
-            "none"
-        };
+        let resolved =
+            resolve_cached_valuation_price(&db, &cat.slug, cat.max_rank, false, INV_ORDER_TTL_SECS);
+        let (plat, src, updated_at) =
+            if resolved.platinum.is_some() || resolved.price_updated_at.is_some() {
+                (
+                    resolved.platinum,
+                    resolved.price_source,
+                    resolved.price_updated_at,
+                )
+            } else if row.platinum.is_some() {
+                (row.platinum, "cache".to_string(), Some(row.updated_at))
+            } else {
+                (None, "none".to_string(), None)
+            };
         items.push(build_inventory_response_item(
             cat.name_en.clone(),
             cat,
             row.quantity,
-            row.platinum,
-            src.to_string(),
+            plat,
+            src,
+            updated_at,
             1.0,
             10,
             12.0,
@@ -312,16 +352,67 @@ pub async fn inventory_evaluate(
 
     for (_, (query, item, qty, conf)) in merged {
         let allow_live = fetch && live_used < max_live;
-        let (plat, src) = if let Some((orders, src)) =
-            get_or_fetch_orders(&db, &wfm, &item.slug, INV_ORDER_TTL_SECS, allow_live, Priority::Normal)
-                .await
-        {
-            if src == "live" {
-                live_used += 1;
+        let (plat, src, price_updated_at) = if allow_live {
+            let mut found_plat = None;
+            let mut found_src = "none".to_string();
+            if let Some((orders, o_src)) = get_or_fetch_orders(
+                &db,
+                &wfm,
+                &item.slug,
+                INV_ORDER_TTL_SECS,
+                true,
+                Priority::Normal,
+            )
+            .await
+            {
+                if o_src == "live" {
+                    live_used += 1;
+                }
+                if let Some(ask) = min_ingame_sell_price(&orders, false) {
+                    found_plat = Some(ask);
+                    found_src = o_src.to_string();
+                }
             }
-            (min_ingame_sell_price(&orders, false), src.to_string())
+            if found_plat.is_none() {
+                if let Some(stats) = get_or_fetch_statistics(
+                    &db,
+                    &wfm,
+                    &item.slug,
+                    INV_STATS_TTL_SECS,
+                    true,
+                    Priority::Normal,
+                )
+                .await
+                {
+                    if let Some((median, _)) = stats_48h_median(&stats, item.max_rank) {
+                        found_plat = Some((median.round() as i64).max(1));
+                        found_src = "stats_48h".to_string();
+                    } else {
+                        found_src = "no_sellers".to_string();
+                    }
+                }
+            }
+            let resolved = resolve_cached_valuation_price(
+                &db,
+                &item.slug,
+                item.max_rank,
+                false,
+                INV_ORDER_TTL_SECS,
+            );
+            (found_plat, found_src, resolved.price_updated_at)
         } else {
-            (None, "none".to_string())
+            let resolved = resolve_cached_valuation_price(
+                &db,
+                &item.slug,
+                item.max_rank,
+                false,
+                INV_ORDER_TTL_SECS,
+            );
+            (
+                resolved.platinum,
+                resolved.price_source,
+                resolved.price_updated_at,
+            )
         };
 
         if should_persist {
@@ -329,7 +420,15 @@ pub async fn inventory_evaluate(
         }
 
         items.push(build_inventory_response_item(
-            query, &item, qty, plat, src, conf, min_plat, min_ratio,
+            query,
+            &item,
+            qty,
+            plat,
+            src,
+            price_updated_at,
+            conf,
+            min_plat,
+            min_ratio,
         ));
     }
 
@@ -362,8 +461,10 @@ pub fn inventory_clear(db: State<'_, LocalDb>) -> Result<InventoryClearResponse,
 
 #[tauri::command]
 pub async fn inventory_sets(
+    app: AppHandle,
     db: State<'_, LocalDb>,
-    wfm: State<'_, Wfm>,
+    queue: State<'_, WfmQueue>,
+    force_refresh: Option<bool>,
 ) -> Result<Vec<PrimeSetResponse>, String> {
     let inv_rows = db.list_inventory()?;
     if inv_rows.is_empty() {
@@ -428,28 +529,7 @@ pub async fn inventory_sets(
         missing_set_slugs.push(root.slug.clone());
     }
 
-    // Lazily fetch a few missing set compositions per call to respect WFM rate limits.
-    for set_slug in missing_set_slugs.into_iter().take(MAX_LAZY_SET_FETCHES) {
-        if let Ok(data) = wfm.fetch_set_items(&set_slug, Priority::Low).await {
-            if let Some(arr) = data.get("items") {
-                let parsed = parse_wfm_catalog(arr, now);
-                let mut req = BTreeMap::new();
-                for part in parsed {
-                    if part.slug != set_slug {
-                        req.insert(part.slug, part.quantity_in_set.max(1));
-                    }
-                }
-                if !req.is_empty() {
-                    if let Ok(json) = serde_json::to_string(&req) {
-                        let _ = db.upsert_prime_set(&set_slug, &json, now);
-                    }
-                    sets.insert(set_slug, req);
-                }
-            }
-        }
-    }
-
-    // Collect price map from price_cache + recent inventory platinum values.
+    // Collect price map from price_cache (with stats_48h fallback) + recent inventory platinum values.
     let mut slugs_needed: HashSet<String> = HashSet::new();
     for (set_slug, req) in &sets {
         let have: i64 = req
@@ -465,25 +545,59 @@ pub async fn inventory_sets(
         }
     }
 
-    let mut prices: HashMap<String, i64> = HashMap::new();
-    let cutoff = now - 86_400;
+    let mut prices: HashMap<String, CachedValuationPrice> = HashMap::new();
+    let cutoff = now - BACKFILL_STALE_SECS;
     for row in &inv_rows {
         if row.updated_at >= cutoff {
             if let Some(plat) = row.platinum {
                 if plat > 0 {
-                    prices.insert(row.slug.clone(), plat);
+                    prices.insert(
+                        row.slug.clone(),
+                        CachedValuationPrice {
+                            platinum: Some(plat),
+                            price_source: "cache".to_string(),
+                            price_updated_at: Some(row.updated_at),
+                        },
+                    );
                 }
             }
         }
     }
-    for slug in slugs_needed {
-        if let Some((orders, _)) =
-            get_or_fetch_orders(&db, &wfm, &slug, INV_ORDER_TTL_SECS, false, Priority::Low).await
-        {
-            if let Some(ask) = min_ingame_sell_price(&orders, false) {
-                prices.insert(slug, ask);
-            }
+
+    for slug in &slugs_needed {
+        let max_rank = by_slug.get(slug.as_str()).map(|i| i.max_rank).unwrap_or(0);
+        let resolved =
+            resolve_cached_valuation_price(&db, slug, max_rank, false, INV_ORDER_TTL_SECS);
+        if resolved.platinum.is_some() || resolved.price_updated_at.is_some() {
+            prices.insert(slug.clone(), resolved);
         }
+    }
+
+    // Enqueue missing set compositions and missing/stale (>24h or forced) prices in WfmQueue.
+    let mut queue_specs = Vec::with_capacity(missing_set_slugs.len() + slugs_needed.len());
+    for set_slug in missing_set_slugs {
+        queue_specs.push(QueueItemSpec {
+            kind: "set".to_string(),
+            slug: set_slug,
+        });
+    }
+    for slug in slugs_needed {
+        queue_specs.push(QueueItemSpec {
+            kind: "orders_48h".to_string(),
+            slug,
+        });
+    }
+    if !queue_specs.is_empty() {
+        let force = force_refresh.unwrap_or(false);
+        let prio = if force {
+            Priority::Normal
+        } else {
+            Priority::Low
+        };
+        let ttl = if force { 0 } else { BACKFILL_STALE_SECS };
+        let _ = queue
+            .enqueue_specs(&app, queue_specs, "sets", prio, None, ttl)
+            .await;
     }
 
     let mut result = Vec::new();
@@ -508,9 +622,20 @@ pub async fn inventory_sets(
 mod tests {
     use super::*;
 
+    fn priced(plat: i64) -> CachedValuationPrice {
+        CachedValuationPrice {
+            platinum: Some(plat),
+            price_source: "cache".to_string(),
+            price_updated_at: Some(1000),
+        }
+    }
+
     #[test]
     fn inventory_recommendation_thresholds() {
-        assert_eq!(inventory_recommendation(None, 45, 10, 12.0), (None, "unknown"));
+        assert_eq!(
+            inventory_recommendation(None, 45, 10, 12.0),
+            (None, "unknown")
+        );
         assert_eq!(
             inventory_recommendation(Some(15), 100, 10, 12.0),
             (Some(15.0), "sell_plat")
@@ -541,10 +666,10 @@ mod tests {
         owned.insert("ash_prime_chassis".to_string(), 1);
 
         let mut prices = HashMap::new();
-        prices.insert("ash_prime_set".to_string(), 120);
-        prices.insert("ash_prime_blueprint".to_string(), 30);
-        prices.insert("ash_prime_chassis".to_string(), 20);
-        prices.insert("ash_prime_systems".to_string(), 40);
+        prices.insert("ash_prime_set".to_string(), priced(120));
+        prices.insert("ash_prime_blueprint".to_string(), priced(30));
+        prices.insert("ash_prime_chassis".to_string(), priced(20));
+        prices.insert("ash_prime_systems".to_string(), priced(40));
 
         let by_slug = HashMap::new();
         let row = compute_prime_set_row("ash_prime_set", &req, &owned, &by_slug, &prices).unwrap();
@@ -556,7 +681,9 @@ mod tests {
         assert_eq!(row.delta, Some(30));
 
         // 0 owned parts => hidden
-        assert!(compute_prime_set_row("ash_prime_set", &req, &HashMap::new(), &by_slug, &prices)
-            .is_none());
+        assert!(
+            compute_prime_set_row("ash_prime_set", &req, &HashMap::new(), &by_slug, &prices)
+                .is_none()
+        );
     }
 }

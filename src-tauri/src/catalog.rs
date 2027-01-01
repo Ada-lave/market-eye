@@ -9,8 +9,16 @@ use crate::db::{CatalogItem, LocalDb};
 use crate::wfm::{Priority, Wfm};
 
 pub const CATALOG_TTL_SECS: i64 = 24 * 3600;
+pub const BACKFILL_STALE_SECS: i64 = 24 * 3600;
 const CATALOG_SYNC_KEY: &str = "catalog_synced_at";
 const WFM_ASSETS_BASE: &str = "https://warframe.market/static/assets/";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedValuationPrice {
+    pub platinum: Option<i64>,
+    pub price_source: String,
+    pub price_updated_at: Option<i64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogSyncResult {
@@ -44,6 +52,7 @@ pub struct CatalogLookupItemResponse {
     pub max_rank: i64,
     pub market_ask: Option<i64>,
     pub market_bid: Option<i64>,
+    pub price_updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,10 +205,7 @@ pub async fn ensure_catalog(
         }
         Err(err) => {
             if count > 0 {
-                let updated_at = db
-                    .get_kv(CATALOG_SYNC_KEY)?
-                    .map(|(_, ts)| ts)
-                    .unwrap_or(0);
+                let updated_at = db.get_kv(CATALOG_SYNC_KEY)?.map(|(_, ts)| ts).unwrap_or(0);
                 Ok(CatalogSyncResult {
                     count,
                     updated_at,
@@ -236,7 +242,11 @@ pub fn min_ingame_sell_price(orders: &Value, intact_only: bool) -> Option<i64> {
                         .map(|s| s.eq_ignore_ascii_case("intact"))
                         .unwrap_or(true))
         })
-        .filter_map(|o| o.get("platinum").and_then(|v| v.as_i64()).filter(|&p| p > 0))
+        .filter_map(|o| {
+            o.get("platinum")
+                .and_then(|v| v.as_i64())
+                .filter(|&p| p > 0)
+        })
         .min()
 }
 
@@ -248,7 +258,11 @@ pub fn max_ingame_buy_price(orders: &Value) -> Option<i64> {
                 && o.get("type").and_then(|v| v.as_str()) == Some("buy")
                 && o.get("perTrade").and_then(|v| v.as_i64()).unwrap_or(1) == 1
         })
-        .filter_map(|o| o.get("platinum").and_then(|v| v.as_i64()).filter(|&p| p > 0))
+        .filter_map(|o| {
+            o.get("platinum")
+                .and_then(|v| v.as_i64())
+                .filter(|&p| p > 0)
+        })
         .max()
 }
 
@@ -371,6 +385,72 @@ pub async fn get_or_fetch_statistics(
     None
 }
 
+pub fn resolve_cached_valuation_price(
+    db: &LocalDb,
+    slug: &str,
+    max_rank: i64,
+    intact_only: bool,
+    live_ttl_secs: i64,
+) -> CachedValuationPrice {
+    let now = now_unix();
+    let orders_entry = db
+        .get_price_cache(&format!("orders:{slug}"), 0)
+        .ok()
+        .flatten();
+    let stats_entry = db
+        .get_price_cache(&format!("stats:{slug}"), 0)
+        .ok()
+        .flatten();
+
+    if let Some(ref o_entry) = orders_entry {
+        if let Ok(orders) = serde_json::from_str::<Value>(&o_entry.payload_json) {
+            if let Some(ask) = min_ingame_sell_price(&orders, intact_only) {
+                let src = if now - o_entry.updated_at <= live_ttl_secs {
+                    "live"
+                } else {
+                    "cache"
+                };
+                return CachedValuationPrice {
+                    platinum: Some(ask),
+                    price_source: src.to_string(),
+                    price_updated_at: Some(o_entry.updated_at),
+                };
+            }
+        }
+    }
+
+    if let Some(ref s_entry) = stats_entry {
+        if let Ok(stats) = serde_json::from_str::<Value>(&s_entry.payload_json) {
+            if let Some((median, _)) = stats_48h_median(&stats, max_rank) {
+                let ts = orders_entry
+                    .as_ref()
+                    .map(|o| o.updated_at.min(s_entry.updated_at))
+                    .unwrap_or(s_entry.updated_at);
+                return CachedValuationPrice {
+                    platinum: Some((median.round() as i64).max(1)),
+                    price_source: "stats_48h".to_string(),
+                    price_updated_at: Some(ts),
+                };
+            }
+        }
+    }
+
+    // Both orders and stats were checked, and neither yielded an ingame seller or 48h sale.
+    if let (Some(o_entry), Some(s_entry)) = (orders_entry, stats_entry) {
+        return CachedValuationPrice {
+            platinum: None,
+            price_source: "no_sellers".to_string(),
+            price_updated_at: Some(o_entry.updated_at.min(s_entry.updated_at)),
+        };
+    }
+
+    CachedValuationPrice {
+        platinum: None,
+        price_source: "none".to_string(),
+        price_updated_at: None,
+    }
+}
+
 pub fn item_matches_words(item: &CatalogItem, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
@@ -462,18 +542,19 @@ pub fn catalog_lookup(
         .into_iter()
         .map(|it| {
             let cache_key = format!("orders:{}", it.slug);
-            let (market_ask, market_bid) = db
+            let (market_ask, market_bid, price_updated_at) = db
                 .get_price_cache(&cache_key, 0)
                 .ok()
                 .flatten()
-                .and_then(|e| serde_json::from_str::<Value>(&e.payload_json).ok())
-                .map(|orders| {
-                    (
+                .and_then(|e| {
+                    let orders = serde_json::from_str::<Value>(&e.payload_json).ok()?;
+                    Some((
                         min_ingame_sell_price(&orders, false),
                         max_ingame_buy_price(&orders),
-                    )
+                        Some(e.updated_at),
+                    ))
                 })
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
             CatalogLookupItemResponse {
                 item_id: it.id,
                 item_url: item_url(&it.slug),
@@ -485,6 +566,7 @@ pub fn catalog_lookup(
                 max_rank: it.max_rank,
                 market_ask,
                 market_bid,
+                price_updated_at,
             }
         })
         .collect();
@@ -558,5 +640,49 @@ mod tests {
         });
         assert_eq!(stats_48h_median(&stats, 5), Some((20.0, 7)));
         assert_eq!(stats_48h_median(&stats, 0), Some((999.0, 107)));
+    }
+
+    #[test]
+    fn cached_valuation_price_distinguishes_missing_48h_fallback_and_no_sellers() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let now = now_unix();
+
+        // 1. Nothing cached -> "none"
+        let p0 = resolve_cached_valuation_price(&db, "rare_part", 0, false, 600);
+        assert_eq!(p0.platinum, None);
+        assert_eq!(p0.price_source, "none");
+        assert_eq!(p0.price_updated_at, None);
+
+        // 2. Orders cached with 0 ingame sellers, no stats yet -> still "none" so stats get fetched
+        db.set_price_cache("orders:rare_part", "orders", "[]", now - 30)
+            .unwrap();
+        let p1 = resolve_cached_valuation_price(&db, "rare_part", 0, false, 600);
+        assert_eq!(p1.platinum, None);
+        assert_eq!(p1.price_source, "none");
+
+        // 3. Stats cached with 0 sales too -> verified "no_sellers"
+        db.set_price_cache(
+            "stats:rare_part",
+            "stats",
+            r#"{"statistics_closed":{"48hours":[]}}"#,
+            now - 20,
+        )
+        .unwrap();
+        let p2 = resolve_cached_valuation_price(&db, "rare_part", 0, false, 600);
+        assert_eq!(p2.platinum, None);
+        assert_eq!(p2.price_source, "no_sellers");
+        assert!(p2.price_updated_at.is_some());
+
+        // 4. Stats cached with 48h median -> "stats_48h" fallback
+        db.set_price_cache(
+            "stats:rare_part",
+            "stats",
+            r#"{"statistics_closed":{"48hours":[{"volume":3,"median":45.0}]}}"#,
+            now - 10,
+        )
+        .unwrap();
+        let p3 = resolve_cached_valuation_price(&db, "rare_part", 0, false, 600);
+        assert_eq!(p3.platinum, Some(45));
+        assert_eq!(p3.price_source, "stats_48h");
     }
 }

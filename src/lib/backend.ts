@@ -12,6 +12,7 @@ import type {
   MarketOrderbook,
   MarketPoint,
   PrimeSetResponse,
+  QueueItemSpec,
   RelicEvaluateResponse,
   RelicSearchItemResponse,
   UserRelicEvaluateResponse,
@@ -19,6 +20,7 @@ import type {
   UserRelicSearchItemResponse,
   WatchItem,
   WatchResponse,
+  WfmQueueStatusPayload,
 } from "./types";
 
 export function formatErrorDetails(error: unknown, context = ""): string {
@@ -78,12 +80,13 @@ export class LocalBackend {
 
   evaluateUserRelics(
     queries: string[],
-    options?: { persist?: boolean; replace?: boolean },
+    options?: { persist?: boolean; replace?: boolean; liveFetch?: boolean },
   ): Promise<UserRelicEvaluateResponse> {
     return invoke<UserRelicEvaluateResponse>("user_relics_evaluate", {
       queries,
       persist: options?.persist ?? true,
       replace: options?.replace ?? false,
+      liveFetch: options?.liveFetch ?? false,
     });
   }
 
@@ -133,8 +136,8 @@ export class LocalBackend {
     return invoke<InventoryClearResponse>("inventory_clear");
   }
 
-  inventorySets(): Promise<PrimeSetResponse[]> {
-    return invoke<PrimeSetResponse[]>("inventory_sets");
+  inventorySets(forceRefresh = false): Promise<PrimeSetResponse[]> {
+    return invoke<PrimeSetResponse[]>("inventory_sets", { forceRefresh });
   }
 
   watchlist(): Promise<WatchResponse[]> {
@@ -187,5 +190,39 @@ export class LocalBackend {
 
   marketOrders(slug: string): Promise<MarketOrderbook> {
     return invoke<MarketOrderbook>("market_item_orders", { slug });
+  }
+
+  wfmQueueStatus(): Promise<WfmQueueStatusPayload> {
+    return invoke<WfmQueueStatusPayload>("wfm_queue_status");
+  }
+
+  wfmQueueEnqueue(
+    specs: QueueItemSpec[],
+    options: {
+      scope: string;
+      priority?: "low" | "normal" | "high";
+      origin?: string | null;
+      ttlSecs?: number;
+    },
+  ): Promise<WfmQueueStatusPayload> {
+    return invoke<WfmQueueStatusPayload>("wfm_queue_enqueue", {
+      specs,
+      scope: options.scope,
+      priority: options.priority ?? "low",
+      origin: options.origin ?? null,
+      ttlSecs: options.ttlSecs ?? 86400,
+    });
+  }
+
+  wfmQueueSetActiveScope(scope: string): Promise<WfmQueueStatusPayload> {
+    return invoke<WfmQueueStatusPayload>("wfm_queue_set_active_scope", { scope });
+  }
+
+  wfmQueueSetPaused(paused: boolean): Promise<WfmQueueStatusPayload> {
+    return invoke<WfmQueueStatusPayload>("wfm_queue_set_paused", { paused });
+  }
+
+  wfmQueueClear(onlyLow = false): Promise<WfmQueueStatusPayload> {
+    return invoke<WfmQueueStatusPayload>("wfm_queue_clear", { onlyLow });
   }
 }

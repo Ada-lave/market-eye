@@ -3,8 +3,10 @@
   import { formatSigned } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { PrimeSetResponse } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import ItemThumb from "./ItemThumb.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   type PrimeSet = PrimeSetResponse;
   type SetFilter = "all" | "complete" | "profitable";
@@ -13,8 +15,10 @@
   let loading = $state(true);
   let error = $state("");
   let refresh = $state(0);
+  let forceRefresh = $state(false);
   let filter = $state<SetFilter>("all");
   let query = $state("");
+  let frozenSlugs = $state<string[] | null>(null);
 
   let publishing = $state<PrimeSet | null>(null);
   let publishPrice = $state(10);
@@ -23,12 +27,17 @@
 
   $effect(() => {
     void refresh;
+    void store.setsRevision;
     void store.inventoryItems;
     let active = true;
-    loading = true;
+    if (sets.length === 0) {
+      loading = true;
+    }
     error = "";
+    const shouldForce = forceRefresh;
+    forceRefresh = false;
     store.client
-      .inventorySets()
+      .inventorySets(shouldForce)
       .then((data) => {
         if (active) sets = data;
       })
@@ -53,7 +62,7 @@
     return { total: sets.length, complete, profitable };
   });
 
-  let visibleSets = $derived.by(() => {
+  let sortedSets = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return sets.filter((s) => {
       if (filter === "complete" && s.have < s.total) return false;
@@ -65,6 +74,16 @@
         s.parts.some((p) => p.label.toLowerCase().includes(q))
       );
     });
+  });
+
+  let visibleSets = $derived(
+    stabilizeOrderOnHover(sortedSets, (s) => s.slug, frozenSlugs),
+  );
+
+  $effect(() => {
+    void filter;
+    void query;
+    frozenSlugs = null;
   });
 
   function open(slug: string): void {
@@ -131,11 +150,28 @@
 
   <div class="spacer"></div>
 
-  <button class="sm" disabled={loading} onclick={() => refresh++}>
+  <button
+    class="sm"
+    disabled={loading || Boolean(store.scopeProgress("sets"))}
+    onclick={() => {
+      forceRefresh = true;
+      refresh++;
+    }}
+  >
     <Icon name="refresh" size={13} />
-    <span>{loading ? "Обновление…" : "Обновить"}</span>
+    <span>
+      {#if store.scopeProgress("sets")}
+        Цены: {store.scopeProgress("sets")!.done}/{store.scopeProgress("sets")!.total}
+      {:else if loading}
+        Обновление…
+      {:else}
+        Обновить цены
+      {/if}
+    </span>
   </button>
 </div>
+
+<WfmQueueBar scope="sets" label="Загрузка составов и цен Прайм-сетов" />
 
 <p class="muted" style="margin: 0 0 12px 0; font-size: 12px;">
   Показывает собранные сеты и сеты, которым не хватает 1–2 деталей. Выгода считается как цена сета минус стоимость своих деталей и докупки.
@@ -158,11 +194,29 @@
     {/if}
   </div>
 {:else}
-  <div class="sets-list">
+  <div
+    class="sets-list"
+    role="region"
+    aria-label="Список Прайм-сетов"
+    onmouseenter={() => {
+      frozenSlugs = sortedSets.map((s) => s.slug);
+    }}
+    onmouseleave={() => {
+      frozenSlugs = null;
+    }}
+  >
     {#each visibleSets as set (set.slug)}
       {@const complete = set.have === set.total}
       {@const delta = set.delta}
       {@const listed = store.wfmSellBySlug.get(set.slug)}
+      {@const setQueued = store.wfmQueuedSlugs.has(set.slug)}
+      {@const anyPartQueued = set.parts.some((p) => store.wfmQueuedSlugs.has(p.slug))}
+      {@const setPriceState = resolveCellPriceState({
+        hasValue: set.price !== null,
+        priceSource: set.price_source,
+        priceUpdatedAt: set.price_updated_at,
+        isQueued: setQueued,
+      })}
       <div class="panel set-card" class:complete-card={complete}>
         <div class="row wrap" style="gap: 8px;">
           <ItemThumb src={set.image_url} alt={set.label} size={38} />
@@ -193,29 +247,67 @@
         <div class="set-metrics num">
           <div class="set-stat">
             <span class="muted">Свои детали</span>
-            <strong>{set.separate !== null ? `${set.separate} пл.` : "—"}</strong>
+            {#if set.separate === null && anyPartQueued}
+              <span class="cell-skeleton sm"></span>
+            {:else}
+              <strong>{set.separate !== null ? `${set.separate} пл.` : "—"}</strong>
+            {/if}
           </div>
           <div class="set-stat">
             <span class="muted">Докупить</span>
-            <strong>{set.cost !== null ? `${set.cost} пл.` : "0 пл."}</strong>
+            {#if set.cost === null && anyPartQueued}
+              <span class="cell-skeleton sm"></span>
+            {:else}
+              <strong>{set.cost !== null ? `${set.cost} пл.` : complete ? "0 пл." : "—"}</strong>
+            {/if}
           </div>
           <div class="set-stat">
             <span class="muted">Цена сета</span>
-            <strong class="gold">{set.price !== null ? `${set.price} пл.` : "—"}</strong>
+            {#if setPriceState === "loading"}
+              <span class="cell-skeleton sm"></span>
+            {:else if set.price !== null}
+              <strong class="gold" class:stale-val={setPriceState === "refreshing_stale"}>
+                {set.price} пл.
+                {#if set.price_source === "stats_48h"}
+                  <span class="tag-48h" title="Медиана сделок за 48ч">48ч</span>
+                {/if}
+                {#if setPriceState === "refreshing_stale"}
+                  <span
+                    class="mini-spin"
+                    class:paused={store.wfmQueue.paused}
+                    class:warn={store.wfmQueue.cooldown_secs > 0}
+                  ></span>
+                {/if}
+              </strong>
+            {:else if setPriceState === "empty_checked"}
+              <span class="muted" style="font-size: 11px;">Нет сделок</span>
+            {:else}
+              <strong class="gold">—</strong>
+            {/if}
           </div>
           <div class="set-stat">
             <span class="muted">Выгода сборки</span>
-            <strong
-              class={delta === null ? "muted" : delta > 0 ? "positive" : delta < 0 ? "negative" : ""}
-            >
-              {delta !== null ? `${formatSigned(delta)} пл.` : "—"}
-            </strong>
+            {#if delta === null && (setQueued || anyPartQueued)}
+              <span class="cell-skeleton sm"></span>
+            {:else}
+              <strong
+                class={delta === null ? "muted" : delta > 0 ? "positive" : delta < 0 ? "negative" : ""}
+              >
+                {delta !== null ? `${formatSigned(delta)} пл.` : "—"}
+              </strong>
+            {/if}
           </div>
         </div>
 
         <div class="parts-grid">
           {#each set.parts as part}
             {@const missing = part.owned < part.needed}
+            {@const partState = resolveCellPriceState({
+              hasValue: part.price !== null,
+              priceSource: part.price_source,
+              priceUpdatedAt: part.price_updated_at,
+              isQueued: store.wfmQueuedSlugs.has(part.slug),
+            })}
             <button
               type="button"
               class="part-chip"
@@ -227,7 +319,29 @@
               <ItemThumb src={part.image_url} alt={part.label} size={18} />
               <span class="part-label">{part.label}</span>
               <span class="num muted">{part.owned}/{part.needed}</span>
-              <span class="num part-price">{part.price !== null ? `${part.price} пл.` : "—"}</span>
+              <span class="num part-price">
+                {#if partState === "loading"}
+                  <span class="cell-skeleton sm"></span>
+                {:else if part.price !== null}
+                  <span class:stale-val={partState === "refreshing_stale"}>
+                    {part.price} пл.
+                    {#if part.price_source === "stats_48h"}
+                      <span class="tag-48h">48ч</span>
+                    {/if}
+                    {#if partState === "refreshing_stale"}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </span>
+                {:else if partState === "empty_checked"}
+                  <span class="muted">нет</span>
+                {:else}
+                  —
+                {/if}
+              </span>
             </button>
           {/each}
         </div>

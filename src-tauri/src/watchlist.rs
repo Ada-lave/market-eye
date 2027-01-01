@@ -5,9 +5,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
-use crate::catalog::{
-    get_or_fetch_orders, is_valid_ingame_order, item_matches_words, now_unix,
-};
+use crate::catalog::{get_or_fetch_orders, is_valid_ingame_order, item_matches_words, now_unix};
 use crate::db::{CatalogItem, LocalDb, WatchRow};
 use crate::wfm::{Priority, Wfm};
 
@@ -32,6 +30,7 @@ pub struct WatchResponse {
     pub seller: Option<String>,
     pub whisper: Option<String>,
     pub image_url: String,
+    pub price_updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +62,10 @@ pub fn find_best_watch_order(orders: &Value, min_rank: i64) -> Option<(i64, Stri
         if rank_opt.unwrap_or(0) < min_rank {
             continue;
         }
-        let Some(price) = order.get("platinum").and_then(|v| v.as_i64()).filter(|&p| p > 0)
+        let Some(price) = order
+            .get("platinum")
+            .and_then(|v| v.as_i64())
+            .filter(|&p| p > 0)
         else {
             continue;
         };
@@ -104,6 +106,7 @@ fn describe_watch(
     row: &WatchRow,
     item: Option<&CatalogItem>,
     best_order: Option<(i64, String, Option<i64>)>,
+    price_updated_at: Option<i64>,
 ) -> WatchResponse {
     let mut label = row.label.clone();
     let (price, seller, whisper) = match (best_order, item) {
@@ -129,6 +132,7 @@ fn describe_watch(
         seller,
         whisper,
         image_url: item.map(|i| i.image_url.clone()).unwrap_or_default(),
+        price_updated_at,
     }
 }
 
@@ -137,13 +141,44 @@ fn build_watch_response_from_cache(
     row: &WatchRow,
     item: Option<&CatalogItem>,
 ) -> WatchResponse {
-    let best = db
+    let entry = db
         .get_price_cache(&format!("orders:{}", row.slug), 0)
         .ok()
-        .flatten()
+        .flatten();
+    let price_updated_at = entry.as_ref().map(|e| e.updated_at);
+    let best = entry
         .and_then(|e| serde_json::from_str::<Value>(&e.payload_json).ok())
         .and_then(|orders| find_best_watch_order(&orders, row.min_rank));
-    describe_watch(row, item, best)
+    describe_watch(row, item, best, price_updated_at)
+}
+
+pub async fn notify_watch_for_slug(
+    app: &AppHandle,
+    db: &LocalDb,
+    poller: &WatchPollerState,
+    slug: &str,
+) {
+    let Ok(rows) = db.list_watchlist() else {
+        return;
+    };
+    let Some(row) = rows.into_iter().find(|r| r.slug == slug && r.enabled) else {
+        return;
+    };
+    let item = db.get_catalog_item_by_slug(slug).ok().flatten();
+    let resp = build_watch_response_from_cache(db, &row, item.as_ref());
+    if let (Some(price), Some(seller)) = (resp.price, resp.seller.as_ref()) {
+        if price <= row.max_price {
+            let key = (seller.clone(), price);
+            let mut guard = poller.last_alerted.lock().await;
+            let already_sent = guard.get(&row.id).is_some_and(|prev| prev == &key);
+            if !already_sent {
+                guard.insert(row.id, key);
+                let _ = app.emit_to("main", "watch-alert", &resp);
+            }
+        } else {
+            poller.last_alerted.lock().await.remove(&row.id);
+        }
+    }
 }
 
 #[tauri::command]
@@ -155,7 +190,9 @@ pub fn watchlist_list(db: State<'_, LocalDb>) -> Result<Vec<WatchResponse>, Stri
 
     Ok(rows
         .iter()
-        .map(|row| build_watch_response_from_cache(&db, row, by_slug.get(row.slug.as_str()).copied()))
+        .map(|row| {
+            build_watch_response_from_cache(&db, row, by_slug.get(row.slug.as_str()).copied())
+        })
         .collect())
 }
 
@@ -230,11 +267,7 @@ pub fn watchlist_add(
 }
 
 #[tauri::command]
-pub fn watchlist_update(
-    db: State<'_, LocalDb>,
-    id: i64,
-    enabled: bool,
-) -> Result<bool, String> {
+pub fn watchlist_update(db: State<'_, LocalDb>, id: i64, enabled: bool) -> Result<bool, String> {
     db.set_watch_enabled(id, enabled, now_unix())
 }
 
@@ -264,19 +297,11 @@ async fn poll_watchlist_once(
 
     for row in &rows {
         let item = by_slug.get(row.slug.as_str()).copied();
-        let best = if row.enabled {
-            get_or_fetch_orders(db, wfm, &row.slug, WATCH_ORDER_TTL_SECS, true, priority)
-                .await
-                .and_then(|(orders, _)| find_best_watch_order(&orders, row.min_rank))
-        } else {
-            db.get_price_cache(&format!("orders:{}", row.slug), 0)
-                .ok()
-                .flatten()
-                .and_then(|e| serde_json::from_str::<Value>(&e.payload_json).ok())
-                .and_then(|orders| find_best_watch_order(&orders, row.min_rank))
-        };
-
-        let resp = describe_watch(row, item, best);
+        if row.enabled {
+            let _ =
+                get_or_fetch_orders(db, wfm, &row.slug, WATCH_ORDER_TTL_SECS, true, priority).await;
+        }
+        let resp = build_watch_response_from_cache(db, row, item);
 
         if row.enabled {
             if let (Some(price), Some(seller)) = (resp.price, resp.seller.as_ref()) {

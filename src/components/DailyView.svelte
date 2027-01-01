@@ -2,9 +2,11 @@
   import { loadStoredJson, openExternalUrl, saveStoredJson } from "../lib/desktop";
   import { store } from "../lib/store.svelte";
   import type { DailyResponse } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import ItemThumb from "./ItemThumb.svelte";
   import Pagination from "./Pagination.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   type DailyTab = "syndicates" | "vosfor" | "aya";
   type StandingSort = "value" | "price" | "volume";
@@ -36,23 +38,28 @@
   let loading = $state(true);
   let error = $state("");
   let refresh = $state(0);
-  let forceRefresh = $state(false);
 
   let syndicateQuery = $state("");
   let standingSort = $state<StandingSort>("value");
   let standingPage = $state(1);
   let standingPageSize = $state(25);
+  let frozenStandingSlugs = $state<string[] | null>(null);
+  let frozenPackKeys = $state<string[] | null>(null);
+  let frozenAyaSlugs = $state<string[] | null>(null);
+
+  $effect(() => {
+    void store.setActiveQueueScope("daily");
+  });
 
   $effect(() => {
     void refresh;
+    void store.dailyRevision;
     saveStoredJson(key, selected);
     let active = true;
     const factions = [...selected];
     async function load() {
       try {
-        const shouldForce = forceRefresh;
-        forceRefresh = false;
-        const next = await store.client.daily(factions, shouldForce);
+        const next = await store.client.daily(factions, false);
         if (active) {
           data = next;
           error = "";
@@ -71,6 +78,13 @@
     };
   });
 
+  $effect(() => {
+    const curTab = tab;
+    const curData = data;
+    if (!curData) return;
+    store.enqueueDailySubtab(curTab, curData, false);
+  });
+
   function toggleFaction(id: string): void {
     if (selected.includes(id)) {
       selected = selected.filter((f) => f !== id);
@@ -79,7 +93,7 @@
     }
   }
 
-  let filteredStanding = $derived.by(() => {
+  let sortedStanding = $derived.by(() => {
     const rows = data?.standing ?? [];
     const q = syndicateQuery.trim().toLowerCase();
     const filtered = q
@@ -91,16 +105,27 @@
         )
       : rows;
     return [...filtered].sort((a, b) => {
-      if (standingSort === "price") return b.price - a.price || b.value - a.value;
-      if (standingSort === "volume") return b.volume - a.volume || b.value - a.value;
-      return b.value - a.value || b.volume - a.volume;
+      const av = a.value ?? -1;
+      const bv = b.value ?? -1;
+      const ap = a.price ?? -1;
+      const bp = b.price ?? -1;
+      const avol = a.volume ?? -1;
+      const bvol = b.volume ?? -1;
+      if (standingSort === "price") return bp - ap || bv - av || a.label.localeCompare(b.label);
+      if (standingSort === "volume") return bvol - avol || bv - av || a.label.localeCompare(b.label);
+      return bv - av || bvol - avol || a.label.localeCompare(b.label);
     });
   });
+
+  let filteredStanding = $derived(
+    stabilizeOrderOnHover(sortedStanding, (it) => it.slug, frozenStandingSlugs),
+  );
 
   $effect(() => {
     void syndicateQuery;
     void standingSort;
     standingPage = 1;
+    frozenStandingSlugs = null;
   });
 
   let pagedStanding = $derived.by(() => {
@@ -110,19 +135,29 @@
     return filteredStanding.slice(start, start + standingPageSize);
   });
 
-  let sortedPacks = $derived.by(() => {
+  let rawSortedPacks = $derived.by(() => {
     return [...(data?.packs ?? [])].sort((a, b) => (b.ev ?? -1) - (a.ev ?? -1));
   });
 
-  let bestPackKey = $derived(sortedPacks.find((p) => p.ev !== null)?.key ?? null);
+  let sortedPacks = $derived(
+    stabilizeOrderOnHover(rawSortedPacks, (p) => p.key, frozenPackKeys),
+  );
 
-  let sortedAya = $derived.by(() => {
+  let bestPackKey = $derived(rawSortedPacks.find((p) => p.ev !== null)?.key ?? null);
+
+  let rawSortedAya = $derived.by(() => {
     return [...(data?.aya ?? [])].sort(
       (a, b) => Math.max(b.price ?? -1, b.ev ?? -1) - Math.max(a.price ?? -1, a.ev ?? -1),
     );
   });
 
-  let bestAyaSlug = $derived(sortedAya[0]?.slug ?? null);
+  let sortedAya = $derived(
+    stabilizeOrderOnHover(rawSortedAya, (r) => r.slug, frozenAyaSlugs),
+  );
+
+  let bestAyaSlug = $derived(
+    rawSortedAya.find((r) => r.price !== null || r.ev !== null)?.slug ?? null,
+  );
 
   function open(slug: string): void {
     void openExternalUrl("https://warframe.market/items/" + encodeURIComponent(slug));
@@ -163,17 +198,17 @@
     </div>
     <button
       class="sm"
-      disabled={Boolean(store.dailyProgress)}
+      disabled={Boolean(store.scopeProgress("daily")) || !data}
       onclick={() => {
-        loading = true;
-        forceRefresh = true;
-        refresh++;
+        if (data) {
+          store.enqueueDailySubtab(tab, data, true);
+        }
       }}
     >
       <Icon name="refresh" size={13} />
       <span>
-        {#if store.dailyProgress}
-          Обновление {store.dailyProgress.done}/{store.dailyProgress.total}…
+        {#if store.scopeProgress("daily")}
+          Цены: {store.scopeProgress("daily")!.done}/{store.scopeProgress("daily")!.total}…
         {:else}
           Обновить цены
         {/if}
@@ -181,20 +216,7 @@
     </button>
   </div>
 
-  {#if store.dailyProgress}
-    <div class="panel" style="margin-bottom: 12px; padding: 10px 12px;">
-      <div class="row" style="font-size: 12px; margin-bottom: 6px;">
-        <span class="muted">Обновление статистики Warframe Market…</span>
-        <div class="spacer"></div>
-        <span class="num">{store.dailyProgress.done} / {store.dailyProgress.total}</span>
-      </div>
-      <div style="height: 4px; border-radius: 999px; background: var(--border); overflow: hidden;">
-        <div
-          style={`height: 100%; background: var(--accent, #d9a441); width: ${Math.round((store.dailyProgress.done / Math.max(1, store.dailyProgress.total)) * 100)}%;`}
-        ></div>
-      </div>
-    </div>
-  {/if}
+  <WfmQueueBar scope="daily" label="Загрузка статистики и цен Warframe Market" />
 
   {#if error}
     <div class="err-banner">{error}</div>
@@ -253,10 +275,20 @@
 
     {#if filteredStanding.length === 0}
       <div class="empty-state">
-        В кэше пока нет подтверждённых продаж для выбранных синдикатов.
+        Ничего не найдено для выбранных синдикатов.
       </div>
     {:else}
-      <div class="table-box">
+      <div
+        class="table-box"
+        role="region"
+        aria-label="Таблица предложений синдикатов"
+        onmouseenter={() => {
+          frozenStandingSlugs = sortedStanding.map((i) => i.slug);
+        }}
+        onmouseleave={() => {
+          frozenStandingSlugs = null;
+        }}
+      >
         <table>
           <thead>
             <tr>
@@ -271,12 +303,19 @@
           </thead>
           <tbody>
             {#each pagedStanding as item, idx (item.slug)}
+              {@const isQueued = store.wfmQueuedSlugs.has(item.slug)}
+              {@const cellState = resolveCellPriceState({
+                hasValue: item.price !== null,
+                priceSource: item.price_status === "no_sales" ? "no_sales" : "cache",
+                priceUpdatedAt: item.price_updated_at,
+                isQueued,
+              })}
               <tr>
                 <td>
                   <div class="row" style="gap: 8px;">
                     <ItemThumb src={item.image_url} alt={item.label} size={30} />
                     <strong style="font-weight: 500;">{item.label}</strong>
-                    {#if standingPage === 1 && idx === 0 && standingSort === "value"}
+                    {#if standingPage === 1 && idx === 0 && standingSort === "value" && item.value !== null}
                       <span class="pill high">Топ</span>
                     {/if}
                   </div>
@@ -289,10 +328,43 @@
                   </div>
                 </td>
                 <td class="num muted">{item.cost.toLocaleString("ru")}</td>
-                <td class="num">{item.volume}</td>
-                <td class="num"><strong>{item.price} пл.</strong></td>
                 <td class="num">
-                  <strong class="gold">{item.value} пл.</strong>
+                  {#if cellState === "loading"}
+                    <span class="cell-skeleton sm"></span>
+                  {:else if item.volume !== null}
+                    {item.volume}
+                  {:else}
+                    <span class="muted">—</span>
+                  {/if}
+                </td>
+                <td class="num">
+                  {#if cellState === "loading"}
+                    <span class="cell-skeleton"></span>
+                  {:else if item.price !== null}
+                    <span class:stale-val={cellState === "refreshing_stale"}>
+                      <strong>{item.price} пл.</strong>
+                      {#if cellState === "refreshing_stale"}
+                        <span
+                          class="mini-spin"
+                          class:paused={store.wfmQueue.paused}
+                          class:warn={store.wfmQueue.cooldown_secs > 0}
+                        ></span>
+                      {/if}
+                    </span>
+                  {:else if cellState === "empty_checked"}
+                    <span class="muted" style="font-size: 11px;">Нет сделок</span>
+                  {:else}
+                    <span class="muted">—</span>
+                  {/if}
+                </td>
+                <td class="num">
+                  {#if cellState === "loading"}
+                    <span class="cell-skeleton"></span>
+                  {:else if item.value !== null}
+                    <strong class="gold">{item.value} пл.</strong>
+                  {:else}
+                    <span class="muted">—</span>
+                  {/if}
                 </td>
                 <td style="text-align: right;">
                   <button
@@ -319,7 +391,17 @@
     <p class="muted" style="margin: 0 0 12px 0; font-size: 12px;">
       Три мистификатора за 200 Восфора у Лойда. Отсортировано по ожидаемой стоимости (EV). Покрытие показывает долю вероятности с известной рыночной ценой.
     </p>
-    <div class="table-box">
+    <div
+      class="table-box"
+      role="region"
+      aria-label="Таблица наборов Лойда"
+      onmouseenter={() => {
+        frozenPackKeys = rawSortedPacks.map((p) => p.key);
+      }}
+      onmouseleave={() => {
+        frozenPackKeys = null;
+      }}
+    >
       <table>
         <thead>
           <tr>
@@ -331,6 +413,7 @@
         <tbody>
           {#each sortedPacks as pack (pack.key)}
             {@const isBest = pack.key === bestPackKey}
+            {@const packQueued = pack.all_slugs.some((s) => store.wfmQueuedSlugs.has(s))}
             <tr class:best-row={isBest}>
               <td>
                 <div class="row" style="gap: 8px;">
@@ -350,13 +433,24 @@
                 </div>
               </td>
               <td class="num">
-                {#if pack.ev === null}
+                {#if pack.ev === null && packQueued}
+                  <span class="cell-skeleton"></span>
+                {:else if pack.ev === null}
                   <span class="muted">Нет данных</span>
                 {:else}
-                  <strong class={isBest ? "positive" : "gold"}>{pack.ev} пл.</strong>
-                  {#if pack.coverage < 100}
-                    <span class="pill mid" style="margin-left: 6px;">Частично</span>
-                  {/if}
+                  <span class:stale-val={packQueued}>
+                    <strong class={isBest ? "positive" : "gold"}>{pack.ev} пл.</strong>
+                    {#if pack.coverage < 100}
+                      <span class="pill mid" style="margin-left: 6px;">Частично</span>
+                    {/if}
+                    {#if packQueued}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </span>
                 {/if}
               </td>
             </tr>
@@ -371,10 +465,29 @@
     {#if sortedAya.length === 0}
       <div class="empty-state">Нет данных о текущей ротации Варзии.</div>
     {:else}
-      <div class="aya-grid">
+      <div
+        class="aya-grid"
+        role="region"
+        aria-label="Реликвии Варзии за Айю"
+        onmouseenter={() => {
+          frozenAyaSlugs = rawSortedAya.map((r) => r.slug);
+        }}
+        onmouseleave={() => {
+          frozenAyaSlugs = null;
+        }}
+      >
         {#each sortedAya as relic (relic.slug)}
           {@const isBest = relic.slug === bestAyaSlug}
           {@const openBetter = relic.ev !== null && (relic.price === null || relic.ev > relic.price)}
+          {@const relicState = resolveCellPriceState({
+            hasValue: relic.price !== null,
+            priceSource: relic.price_source,
+            priceUpdatedAt: relic.price_updated_at,
+            isQueued: store.wfmQueuedSlugs.has(relic.slug),
+          })}
+          {@const dropsQueued = relic.drops.some(
+            (d) => !d.is_forma && Boolean(d.slug) && store.wfmQueuedSlugs.has(d.slug),
+          )}
           <div class="panel aya-card" class:best-card={isBest}>
             <div class="row wrap" style="margin-bottom: 10px;">
               <ItemThumb src={relic.image_url} alt={relic.label} size={34} />
@@ -396,22 +509,87 @@
             <div class="aya-metrics num">
               <div class="aya-stat" class:highlight-stat={!openBetter && relic.price !== null}>
                 <span class="muted">Продать запечатанную</span>
-                <strong>{relic.price ?? "—"} пл.</strong>
+                {#if relicState === "loading"}
+                  <span class="cell-skeleton sm"></span>
+                {:else if relic.price !== null}
+                  <strong class:stale-val={relicState === "refreshing_stale"}>
+                    {relic.price} пл.
+                    {#if relic.price_source === "stats_48h"}
+                      <span class="tag-48h">48ч</span>
+                    {/if}
+                    {#if relicState === "refreshing_stale"}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </strong>
+                {:else if relicState === "empty_checked"}
+                  <span class="muted">Нет сделок</span>
+                {:else}
+                  <strong>—</strong>
+                {/if}
               </div>
               <div class="aya-stat" class:highlight-stat={openBetter}>
                 <span class="muted">Открыть (сред. EV)</span>
-                <strong class="gold">{relic.ev ?? "—"} пл.</strong>
+                {#if relic.ev === null && dropsQueued}
+                  <span class="cell-skeleton sm"></span>
+                {:else if relic.ev !== null}
+                  <strong class="gold" class:stale-val={dropsQueued}>
+                    {relic.ev} пл.
+                    {#if dropsQueued}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                      ></span>
+                    {/if}
+                  </strong>
+                {:else}
+                  <strong class="gold">—</strong>
+                {/if}
               </div>
             </div>
 
             <div class="drops-grid">
               {#each relic.drops as d}
+                {@const dState = resolveCellPriceState({
+                  hasValue: d.is_forma || d.price !== null,
+                  priceSource: d.price_source,
+                  priceUpdatedAt: d.price_updated_at,
+                  isQueued: !d.is_forma && Boolean(d.slug) && store.wfmQueuedSlugs.has(d.slug),
+                })}
                 <div class="drop-chip">
                   <div class="row" style="gap: 6px; min-width: 0;">
                     <ItemThumb src={d.image_url} alt={d.label} size={20} />
                     <span class="drop-name" title={d.label}>{d.label}</span>
                   </div>
-                  <span class="num drop-price">{d.price !== null ? `${d.price} пл.` : "—"}</span>
+                  <span class="num drop-price">
+                    {#if d.is_forma}
+                      0 пл.
+                    {:else if dState === "loading"}
+                      <span class="cell-skeleton sm"></span>
+                    {:else if d.price !== null}
+                      <span class:stale-val={dState === "refreshing_stale"}>
+                        {d.price} пл.
+                        {#if d.price_source === "stats_48h"}
+                          <span class="tag-48h">48ч</span>
+                        {/if}
+                        {#if dState === "refreshing_stale"}
+                          <span
+                            class="mini-spin"
+                            class:paused={store.wfmQueue.paused}
+                            class:warn={store.wfmQueue.cooldown_secs > 0}
+                          ></span>
+                        {/if}
+                      </span>
+                    {:else if dState === "empty_checked"}
+                      <span class="muted">нет</span>
+                    {:else}
+                      —
+                    {/if}
+                  </span>
                 </div>
               {/each}
             </div>

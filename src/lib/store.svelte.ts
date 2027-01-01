@@ -17,6 +17,8 @@ import {
   listenDailyProgress,
   listenRelicScanHotkey,
   listenWatchAlert,
+  listenWfmQueueStatus,
+  listenWfmQueueUpdated,
   loadHotkeySettings,
   loadOverlaySettings,
   loadStoredJson,
@@ -39,15 +41,19 @@ import {
 import { mergeInventoryEvaluation } from "./inventory";
 import type { TabName } from "./modules";
 import { getBundledReleaseNotes } from "./release-notes";
+import { BACKFILL_STALE_SECS, isPriceMissingOrStale } from "./wfmQueue";
 import type {
   CatalogLookupItemResponse,
   DailyProgressPayload,
+  DailyResponse,
   HotkeySettings,
   InventoryItemResponse,
   OcrCapabilities,
   OcrModelDownloadProgress,
   OverlayPayload,
   OverlaySettings,
+  QueueItemSpec,
+  QueueScopeProgress,
   RelicEvaluateResponse,
   RelicHistoryEntry,
   StatusToastPayload,
@@ -55,11 +61,14 @@ import type {
   ToastAlertSettings,
   UserRelicEvaluateResponse,
   UserRelicResponse,
+  WatchResponse,
   WfmEnrichedOrder,
   WfmOrder,
   WfmPresenceSettings,
   WfmPresenceSnapshot,
   WfmProfile,
+  WfmQueueStatusPayload,
+  WfmQueueUpdatedPayload,
   WfmUpdateOrderInput,
 } from "./types";
 import {
@@ -139,7 +148,27 @@ class AppStore {
 
   watchRevision = $state(0);
   watchTriggeredCount = $state(0);
+  setsRevision = $state(0);
+  dailyRevision = $state(0);
   dailyProgress = $state<DailyProgressPayload | null>(null);
+
+  wfmQueue = $state<WfmQueueStatusPayload>({
+    phase: "idle",
+    paused: false,
+    done: 0,
+    total: 0,
+    remaining: 0,
+    eta_secs: 0,
+    cooldown_secs: 0,
+    active_scope: "relics",
+    current_slug: null,
+    current_label: null,
+    scopes: [],
+    origins: [],
+    queued_slugs: [],
+  });
+  wfmQueueDoneFlash = $state(false);
+  wfmQueuedSlugs = $derived(new Set(this.wfmQueue.queued_slugs));
 
   overlaySettings = $state<OverlaySettings>(loadOverlaySettings());
   toastAlertSettings = $state<ToastAlertSettings>(loadToastAlertSettings());
@@ -214,9 +243,11 @@ class AppStore {
   private wfmPresenceCleanup: (() => void) | null = null;
   private watchAlertCleanup: (() => void) | null = null;
   private dailyProgressCleanup: (() => void) | null = null;
+  private wfmQueueStatusCleanup: (() => void) | null = null;
+  private wfmQueueUpdatedCleanup: (() => void) | null = null;
+  private wfmQueueDoneTimer: ReturnType<typeof setTimeout> | null = null;
   private overlayHideTimer: ReturnType<typeof setTimeout> | null = null;
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
-  private pendingInventoryRefreshSlugs = new Set<string>();
 
   pushToast(
     text: string,
@@ -319,6 +350,21 @@ class AppStore {
       this.dailyProgressCleanup = await listenDailyProgress((progress) => {
         this.dailyProgress = progress.done >= progress.total ? null : progress;
       });
+      this.wfmQueueStatusCleanup?.();
+      this.wfmQueueStatusCleanup = await listenWfmQueueStatus((payload) => {
+        this.handleQueueStatus(payload);
+      });
+      this.wfmQueueUpdatedCleanup?.();
+      this.wfmQueueUpdatedCleanup = await listenWfmQueueUpdated((payload) => {
+        void this.handleQueueUpdated(payload);
+      });
+      if (isTauri()) {
+        try {
+          this.wfmQueue = await this.client.wfmQueueStatus();
+        } catch {
+          // Keep default idle snapshot.
+        }
+      }
 
       await this.syncCatalog(false);
       await Promise.all([
@@ -724,6 +770,322 @@ class AppStore {
     await this.updateHotkeySettings({ ...DEFAULT_HOTKEY_SETTINGS });
   }
 
+  // ---- WFM Queue & Auto-backfill ----
+
+  scopeProgress(scope: string): QueueScopeProgress | null {
+    return this.wfmQueue.scopes.find((s) => s.scope === scope && s.done < s.total) ?? null;
+  }
+
+  async setActiveQueueScope(scope: string): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      this.wfmQueue = await this.client.wfmQueueSetActiveScope(scope);
+    } catch {
+      // Ignore transient errors.
+    }
+  }
+
+  async toggleQueuePaused(): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      this.wfmQueue = await this.client.wfmQueueSetPaused(!this.wfmQueue.paused);
+    } catch (error) {
+      this.handleError(error, "toggleQueuePaused");
+    }
+  }
+
+  async clearWfmQueue(onlyLow = false): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      this.wfmQueue = await this.client.wfmQueueClear(onlyLow);
+      this.wfmQueueDoneFlash = false;
+    } catch (error) {
+      this.handleError(error, "clearWfmQueue");
+    }
+  }
+
+  async enqueueBackfill(scope: string, specs: QueueItemSpec[]): Promise<void> {
+    if (!isTauri() || specs.length === 0) return;
+    try {
+      this.wfmQueue = await this.client.wfmQueueEnqueue(specs, {
+        scope,
+        priority: "low",
+        ttlSecs: BACKFILL_STALE_SECS,
+      });
+    } catch {
+      // Non-fatal background enqueue.
+    }
+  }
+
+  async enqueueManualRefresh(
+    scope: string,
+    specs: QueueItemSpec[],
+    options?: { origin?: string | null; ttlSecs?: number },
+  ): Promise<void> {
+    if (!isTauri() || specs.length === 0) return;
+    try {
+      this.wfmQueue = await this.client.wfmQueueEnqueue(specs, {
+        scope,
+        priority: "normal",
+        origin: options?.origin ?? null,
+        ttlSecs: options?.ttlSecs ?? 0,
+      });
+    } catch (error) {
+      this.handleError(error, "enqueueManualRefresh");
+    }
+  }
+
+  private handleQueueStatus(payload: WfmQueueStatusPayload): void {
+    this.wfmQueue = payload;
+    const invScope = payload.scopes.find((s) => s.scope === "inventory" && s.done < s.total);
+    this.inventoryPriceProgress = invScope ? { done: invScope.done, total: invScope.total } : null;
+    const relScope = payload.scopes.find((s) => s.scope === "relics" && s.done < s.total);
+    this.userRelicsPriceProgress = relScope ? { done: relScope.done, total: relScope.total } : null;
+
+    if (payload.phase === "done") {
+      if (this.wfmQueueDoneTimer) clearTimeout(this.wfmQueueDoneTimer);
+      this.wfmQueueDoneFlash = true;
+      this.wfmQueueDoneTimer = setTimeout(() => {
+        this.wfmQueueDoneFlash = false;
+        if (this.wfmQueue.phase === "done" && this.wfmQueue.remaining === 0) {
+          this.wfmQueue = { ...this.wfmQueue, phase: "idle", done: 0, total: 0, scopes: [], origins: [] };
+        }
+      }, 2800);
+    } else if (payload.remaining > 0) {
+      if (this.wfmQueueDoneTimer) {
+        clearTimeout(this.wfmQueueDoneTimer);
+        this.wfmQueueDoneTimer = null;
+      }
+      this.wfmQueueDoneFlash = false;
+    }
+
+    // In-game toast overlay updates ONLY for hotkey-triggered scans (F9/F10/F11).
+    if ((this.relicScanning || this.relicEvaluating) && payload.cooldown_secs > 0) {
+      const f9Key = formatHotkeyLabel(this.hotkeySettings.scanRelics);
+      void this.emitStatusOverlay(
+        "f9",
+        "info",
+        `Реликвии · ${f9Key}`,
+        `Лимит WFM · ожидание ${payload.cooldown_secs} с…`,
+        6,
+      );
+    }
+
+    const f10Orig = payload.origins.find((o) => o.origin === "f10" && o.done < o.total);
+    if (f10Orig) {
+      const f10Key = formatHotkeyLabel(this.hotkeySettings.scanInventory);
+      const body =
+        payload.cooldown_secs > 0
+          ? `Лимит WFM · пауза ${payload.cooldown_secs} с (${f10Orig.done}/${f10Orig.total})`
+          : `Загрузка цен с WFM: ${f10Orig.done}/${f10Orig.total}…`;
+      void this.emitStatusOverlay("f10", "info", `Инвентарь · ${f10Key}`, body, 8);
+    }
+
+    const f11Orig = payload.origins.find((o) => o.origin === "f11" && o.done < o.total);
+    if (f11Orig) {
+      const f11Key = formatHotkeyLabel(this.hotkeySettings.scanUserRelics);
+      const body =
+        payload.cooldown_secs > 0
+          ? `Лимит WFM · пауза ${payload.cooldown_secs} с (${f11Orig.done}/${f11Orig.total})`
+          : `Загрузка цен реликвий: ${f11Orig.done}/${f11Orig.total}…`;
+      void this.emitStatusOverlay("f11", "info", `Мои реликвии · ${f11Key}`, body, 8);
+    }
+  }
+
+  private async handleQueueUpdated(payload: WfmQueueUpdatedPayload): Promise<void> {
+    const scopeSet = new Set(payload.scopes);
+    const tasks: Promise<unknown>[] = [];
+
+    if (scopeSet.has("inventory")) {
+      tasks.push(this.refreshInventory());
+    }
+    if (scopeSet.has("relics")) {
+      tasks.push(this.refreshUserRelics());
+    }
+    if (scopeSet.has("portfolio")) {
+      tasks.push(this.reenrichCachedWfmOrders());
+    }
+    if (scopeSet.has("sets")) {
+      this.setsRevision++;
+    }
+    if (scopeSet.has("daily")) {
+      this.dailyRevision++;
+    }
+    if (scopeSet.has("watch")) {
+      this.watchRevision++;
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+
+    for (const completed of payload.completed_origins) {
+      if (completed === "f10") {
+        const f10Key = formatHotkeyLabel(this.hotkeySettings.scanInventory);
+        const sellPlat = this.inventoryItems.filter(
+          (it) =>
+            it.platinum !== null &&
+            (it.platinum >= this.inventoryMinPlat ||
+              (it.plat_per_100_ducats !== null &&
+                it.plat_per_100_ducats >= this.inventoryMinPlatPer100)),
+        );
+        const sellSum = sellPlat.reduce((acc, it) => acc + (it.platinum ?? 0) * (it.quantity || 1), 0);
+        const sellPart = sellPlat.length > 0 ? ` · за пл.: ${sellPlat.length} (${sellSum} пл.)` : "";
+        void this.emitStatusOverlay(
+          "f10",
+          "success",
+          `Инвентарь · ${f10Key}`,
+          `Цены обновлены (${this.inventoryItems.length} поз.)${sellPart}`,
+          5,
+        );
+      } else if (completed === "f11") {
+        const f11Key = formatHotkeyLabel(this.hotkeySettings.scanUserRelics);
+        const sorted = [...this.userRelics].sort(
+          (a, b) =>
+            (b.ev_radiant ?? b.ev_intact ?? b.sealed_plat ?? -1) -
+            (a.ev_radiant ?? a.ev_intact ?? a.sealed_plat ?? -1),
+        );
+        const best = sorted[0];
+        const bestVal = best ? (best.ev_radiant ?? best.ev_intact ?? best.sealed_plat) : null;
+        const bestLabel =
+          best && bestVal !== null ? ` · топ: ${best.tier} ${best.code} (${bestVal} пл.)` : "";
+        void this.emitStatusOverlay(
+          "f11",
+          "success",
+          `Мои реликвии · ${f11Key}`,
+          `Оценено ${this.userRelics.length} рел.${bestLabel}`,
+          5,
+        );
+      }
+    }
+  }
+
+  private collectRelicSpecs(relics: UserRelicResponse[], onlyStale: boolean): QueueItemSpec[] {
+    const specs: QueueItemSpec[] = [];
+    const seen = new Set<string>();
+    for (const relic of relics) {
+      if (relic.slug && (!onlyStale || isPriceMissingOrStale(relic.sealed_updated_at))) {
+        if (!seen.has(relic.slug)) {
+          seen.add(relic.slug);
+          specs.push({ kind: "orders_48h", slug: relic.slug });
+        }
+      }
+      for (const drop of relic.rewards) {
+        if (drop.is_forma || !drop.slug) continue;
+        if (!onlyStale || isPriceMissingOrStale(drop.price_updated_at)) {
+          if (!seen.has(drop.slug)) {
+            seen.add(drop.slug);
+            specs.push({ kind: "orders_48h", slug: drop.slug });
+          }
+        }
+      }
+    }
+    return specs;
+  }
+
+  backfillUserRelicsIfNeeded(): void {
+    const specs = this.collectRelicSpecs(this.userRelics, true);
+    if (specs.length > 0) {
+      void this.enqueueBackfill("relics", specs);
+    }
+  }
+
+  backfillInventoryIfNeeded(): void {
+    const specs: QueueItemSpec[] = this.inventoryItems
+      .filter((it) => it.slug && isPriceMissingOrStale(it.price_updated_at))
+      .map((it) => ({ kind: "orders_48h", slug: it.slug }));
+    if (specs.length > 0) {
+      void this.enqueueBackfill("inventory", specs);
+    }
+  }
+
+  backfillPortfolioIfNeeded(force = false): void {
+    const seen = new Set<string>();
+    const specs: QueueItemSpec[] = [];
+    for (const order of this.wfmOrders) {
+      if (!order.slug || seen.has(order.slug)) continue;
+      if (force || isPriceMissingOrStale(order.price_updated_at)) {
+        seen.add(order.slug);
+        specs.push({ kind: "orders", slug: order.slug });
+      }
+    }
+    if (specs.length === 0) return;
+    if (force) {
+      void this.enqueueManualRefresh("portfolio", specs, { ttlSecs: 180 });
+    } else {
+      void this.enqueueBackfill("portfolio", specs);
+    }
+  }
+
+  backfillWatchlist(watches: WatchResponse[], force = false): void {
+    const specs: QueueItemSpec[] = [];
+    const seen = new Set<string>();
+    for (const w of watches) {
+      if (!w.enabled || !w.slug || seen.has(w.slug)) continue;
+      if (force || isPriceMissingOrStale(w.price_updated_at)) {
+        seen.add(w.slug);
+        specs.push({ kind: "orders", slug: w.slug });
+      }
+    }
+    if (specs.length === 0) return;
+    if (force) {
+      void this.enqueueManualRefresh("watch", specs, { ttlSecs: 0 });
+    } else {
+      void this.enqueueBackfill("watch", specs);
+    }
+  }
+
+  enqueueDailySubtab(
+    subtab: "syndicates" | "vosfor" | "aya",
+    data: DailyResponse,
+    force = false,
+  ): void {
+    const specs: QueueItemSpec[] = [];
+    const seen = new Set<string>();
+
+    if (subtab === "syndicates") {
+      for (const item of data.standing) {
+        if (!item.slug || seen.has(item.slug)) continue;
+        if (force || isPriceMissingOrStale(item.price_updated_at)) {
+          seen.add(item.slug);
+          specs.push({ kind: "stats", slug: item.slug });
+        }
+      }
+    } else if (subtab === "vosfor") {
+      for (const pack of data.packs) {
+        const list = force ? pack.all_slugs : pack.backfill_slugs;
+        for (const slug of list) {
+          if (!slug || seen.has(slug)) continue;
+          seen.add(slug);
+          specs.push({ kind: "stats", slug });
+        }
+      }
+    } else if (subtab === "aya") {
+      for (const relic of data.aya) {
+        if (relic.slug && !seen.has(relic.slug)) {
+          if (force || isPriceMissingOrStale(relic.price_updated_at)) {
+            seen.add(relic.slug);
+            specs.push({ kind: "orders_48h", slug: relic.slug });
+          }
+        }
+        for (const drop of relic.drops) {
+          if (drop.is_forma || !drop.slug || seen.has(drop.slug)) continue;
+          if (force || isPriceMissingOrStale(drop.price_updated_at)) {
+            seen.add(drop.slug);
+            specs.push({ kind: "orders_48h", slug: drop.slug });
+          }
+        }
+      }
+    }
+
+    if (specs.length === 0) return;
+    if (force) {
+      void this.enqueueManualRefresh("daily", specs, { ttlSecs: 0 });
+    } else {
+      void this.enqueueBackfill("daily", specs);
+    }
+  }
+
   // ---- User Relics (F11) ----
 
   async refreshUserRelics(): Promise<void> {
@@ -747,7 +1109,7 @@ class AppStore {
 
   async evaluateUserRelicQueries(
     queries: string[],
-    options?: { merge?: boolean; forceRefresh?: boolean },
+    options?: { merge?: boolean; forceRefresh?: boolean; origin?: string },
   ): Promise<UserRelicEvaluateResponse | null> {
     const clean = queries.map((q) => q.trim()).filter(Boolean).slice(0, 120);
     if (clean.length === 0) return null;
@@ -756,6 +1118,7 @@ class AppStore {
       const res = await this.client.evaluateUserRelics(clean, {
         persist: true,
         replace: !(options?.merge ?? true),
+        liveFetch: false,
       });
 
       if (options?.merge ?? true) {
@@ -781,26 +1144,28 @@ class AppStore {
       if (res.relics.length > 0 && !this.selectedUserRelicSlug) {
         this.selectedUserRelicSlug = res.relics[0].slug;
       }
+
+      const specs = this.collectRelicSpecs(res.relics, !options?.forceRefresh);
+      if (specs.length > 0) {
+        await this.enqueueManualRefresh("relics", specs, {
+          origin: options?.origin ?? null,
+          ttlSecs: options?.forceRefresh ? 0 : 600,
+        });
+      }
       return res;
     } catch (error) {
       this.handleError(error, "evaluateUserRelicQueries");
       return null;
     } finally {
       this.userRelicsEvaluating = false;
-      this.userRelicsPriceProgress = null;
     }
   }
 
   async refreshUserRelicPrices(): Promise<void> {
     if (this.userRelicsEvaluating || this.userRelics.length === 0) return;
-    const slugs = this.userRelics.map((r) => r.slug);
-    const res = await this.evaluateUserRelicQueries(slugs, {
-      merge: false,
-      forceRefresh: true,
-    });
-    if (res) {
-      this.pushToast(`Цены обновлены для ${res.relics.length} реликвий.`);
-    }
+    const specs = this.collectRelicSpecs(this.userRelics, false);
+    if (specs.length === 0) return;
+    await this.enqueueManualRefresh("relics", specs, { ttlSecs: 0 });
   }
 
   async triggerUserRelicsScan(): Promise<void> {
@@ -829,14 +1194,10 @@ class AppStore {
         void this.emitStatusOverlay("f11", "error", toastTitle, msg, 5);
         return;
       }
-      void this.emitStatusOverlay(
-        "f11",
-        "info",
-        toastTitle,
-        `Считано ${scan.slots.length} карт · загрузка цен…`,
-        10,
-      );
-      const res = await this.evaluateUserRelicQueries(scan.slots, { merge: true });
+      const res = await this.evaluateUserRelicQueries(scan.slots, {
+        merge: true,
+        origin: "f11",
+      });
       if (!res) {
         void this.emitStatusOverlay("f11", "error", toastTitle, "Ошибка оценки реликвий.", 5);
         return;
@@ -851,16 +1212,27 @@ class AppStore {
         );
         return;
       }
-      const best = res.relics[0];
-      const bestVal = best.ev_radiant ?? best.ev_intact ?? best.sealed_plat;
-      const bestLabel = bestVal !== null ? ` · топ: ${best.tier} ${best.code} (${bestVal} пл.)` : "";
-      void this.emitStatusOverlay(
-        "f11",
-        "success",
-        toastTitle,
-        `Распознано ${res.relics.length} рел.${bestLabel}`,
-        5,
-      );
+      const f11Queued = this.wfmQueue.origins.find((o) => o.origin === "f11" && o.done < o.total);
+      if (f11Queued) {
+        void this.emitStatusOverlay(
+          "f11",
+          "info",
+          toastTitle,
+          `Распознано ${res.relics.length} рел. · загрузка цен ${f11Queued.done}/${f11Queued.total}…`,
+          8,
+        );
+      } else {
+        const best = res.relics[0];
+        const bestVal = best.ev_radiant ?? best.ev_intact ?? best.sealed_plat;
+        const bestLabel = bestVal !== null ? ` · топ: ${best.tier} ${best.code} (${bestVal} пл.)` : "";
+        void this.emitStatusOverlay(
+          "f11",
+          "success",
+          toastTitle,
+          `Распознано ${res.relics.length} рел.${bestLabel}`,
+          5,
+        );
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Ошибка сканирования реликвий";
       void this.emitStatusOverlay("f11", "error", toastTitle, msg, 5);
@@ -921,8 +1293,9 @@ class AppStore {
   async triggerInventoryScan(): Promise<void> {
     if (this.inventoryScanning) return;
     this.inventoryScanning = true;
-    let refreshSlugs: string[] = [];
-    void this.emitStatusOverlay("f10", "info", "Инвентарь · F10", "Сканирование экрана киоска…", 6);
+    const keyLabel = formatHotkeyLabel(this.hotkeySettings.scanInventory);
+    const toastTitle = `Инвентарь · ${keyLabel}`;
+    void this.emitStatusOverlay("f10", "info", toastTitle, "Сканирование экрана киоска…", 6);
     try {
       const scan = await scanInventoryScreen(
         this.overlaySettings.ocrLanguage,
@@ -934,54 +1307,64 @@ class AppStore {
       }
       if (scan.warning) {
         this.pushToast(scan.warning, "error");
-        void this.emitStatusOverlay("f10", "error", "Инвентарь · F10", scan.warning, 5);
+        void this.emitStatusOverlay("f10", "error", toastTitle, scan.warning, 5);
         return;
       }
       if (scan.slots.length === 0) {
         const msg = "На экране киоска не найдены названия прайм-предметов.";
         this.pushToast(msg, "error");
-        void this.emitStatusOverlay("f10", "error", "Инвентарь · F10", msg, 5);
+        void this.emitStatusOverlay("f10", "error", toastTitle, msg, 5);
         return;
       }
       const res = await this.evaluateInventoryQueries(scan.slots, true, false);
       if (!res) {
-        void this.emitStatusOverlay("f10", "error", "Инвентарь · F10", "Ошибка оценки предметов.", 5);
+        void this.emitStatusOverlay("f10", "error", toastTitle, "Ошибка оценки предметов.", 5);
         return;
       }
       if (res.items.length === 0) {
         void this.emitStatusOverlay(
           "f10",
           "error",
-          "Инвентарь · F10",
+          toastTitle,
           "Текст считан, но прайм-предметы не распознаны.",
           5,
         );
         return;
       }
-      refreshSlugs = res.refreshSlugs;
+      if (res.refreshSlugs.length > 0) {
+        const specs: QueueItemSpec[] = res.refreshSlugs.map((slug) => ({
+          kind: "orders_48h",
+          slug,
+        }));
+        await this.enqueueManualRefresh("inventory", specs, { origin: "f10", ttlSecs: 600 });
+        const f10Orig = this.wfmQueue.origins.find((o) => o.origin === "f10" && o.done < o.total);
+        if (f10Orig) {
+          void this.emitStatusOverlay(
+            "f10",
+            "info",
+            toastTitle,
+            `Найдено ${res.items.length} поз. · загрузка цен ${f10Orig.done}/${f10Orig.total}…`,
+            8,
+          );
+          return;
+        }
+      }
       const sellPlat = res.items.filter((it) => it.recommendation === "sell_plat");
       const sellSum = sellPlat.reduce((acc, it) => acc + (it.platinum ?? 0), 0);
       const sellPart = sellPlat.length > 0 ? ` · за пл.: ${sellPlat.length} (${sellSum} пл.)` : "";
       void this.emitStatusOverlay(
         "f10",
         "success",
-        "Инвентарь · F10",
+        toastTitle,
         `Найдено ${res.items.length} поз.${sellPart}`,
         5,
       );
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Ошибка сканирования инвентаря";
-      void this.emitStatusOverlay("f10", "error", "Инвентарь · F10", msg, 5);
+      void this.emitStatusOverlay("f10", "error", toastTitle, msg, 5);
       this.handleError(error, "triggerInventoryScan");
     } finally {
       this.inventoryScanning = false;
-    }
-    if (refreshSlugs.length > 0) {
-      void this.refreshInventoryPrices(true, refreshSlugs);
-    } else if (this.pendingInventoryRefreshSlugs.size > 0 && !this.inventoryEvaluating) {
-      const queued = Array.from(this.pendingInventoryRefreshSlugs);
-      this.pendingInventoryRefreshSlugs.clear();
-      void this.refreshInventoryPrices(true, queued);
     }
   }
 
@@ -1039,10 +1422,6 @@ class AppStore {
     }
     if (autoRefresh && refreshSlugs.length > 0) {
       void this.refreshInventoryPrices(true, refreshSlugs);
-    } else if (!this.inventoryScanning && this.pendingInventoryRefreshSlugs.size > 0) {
-      const queued = Array.from(this.pendingInventoryRefreshSlugs);
-      this.pendingInventoryRefreshSlugs.clear();
-      void this.refreshInventoryPrices(true, queued);
     }
     return result;
   }
@@ -1052,89 +1431,22 @@ class AppStore {
       onlySlugs !== undefined ? new Set(Array.from(onlySlugs).filter(Boolean)) : null;
     if (filterSet !== null && filterSet.size === 0) return;
 
-    if (this.inventoryEvaluating || this.inventoryScanning) {
-      if (filterSet !== null) {
-        for (const slug of filterSet) {
-          this.pendingInventoryRefreshSlugs.add(slug);
-        }
-      }
-      return;
-    }
-    if (filterSet === null) {
-      this.pendingInventoryRefreshSlugs.clear();
-    } else {
-      for (const slug of filterSet) {
-        this.pendingInventoryRefreshSlugs.delete(slug);
-      }
-    }
-
     const candidates =
       filterSet !== null
         ? this.inventoryItems.filter((it) => filterSet.has(it.slug))
         : [...this.inventoryItems];
     if (candidates.length === 0) return;
 
-    const snapshot = candidates.sort((a, b) => {
-      const aMissing = a.platinum === null ? 0 : a.price_source !== "live" ? 1 : 2;
-      const bMissing = b.platinum === null ? 0 : b.price_source !== "live" ? 1 : 2;
-      return aMissing - bMissing;
+    const specs: QueueItemSpec[] = candidates
+      .filter((it) => Boolean(it.slug))
+      .map((it) => ({ kind: "orders_48h", slug: it.slug }));
+    if (specs.length === 0) return;
+
+    await this.enqueueManualRefresh("inventory", specs, {
+      ttlSecs: filterSet !== null ? 600 : 0,
     });
-
-    this.inventoryEvaluating = true;
-    this.inventoryPriceProgress = { done: 0, total: snapshot.length };
-    try {
-      const updatedBySlug = new Map<string, InventoryItemResponse>();
-      let latestEvaluatedAt = this.inventoryLastEvaluatedAt;
-      const chunkSize = 15;
-
-      for (let i = 0; i < snapshot.length; i += chunkSize) {
-        const chunk = snapshot.slice(i, i + chunkSize);
-        const res = await this.client.evaluateInventory(
-          chunk.map((it) => it.name),
-          {
-            liveFetch: true,
-            liveLimit: chunk.length,
-            minPlatToSell: this.inventoryMinPlat,
-            minPlatPer100Ducats: this.inventoryMinPlatPer100,
-            persist: true,
-            replace: false,
-          },
-        );
-        for (const item of res.items) {
-          updatedBySlug.set(item.slug, item);
-        }
-        latestEvaluatedAt = res.evaluated_at;
-        this.inventoryPriceProgress = {
-          done: Math.min(snapshot.length, i + chunk.length),
-          total: snapshot.length,
-        };
-      }
-
-      if (updatedBySlug.size > 0) {
-        this.inventoryItems = this.inventoryItems.map((existing) => {
-          const fresh = updatedBySlug.get(existing.slug);
-          if (!fresh) return existing;
-          return { ...fresh, quantity: Math.max(1, existing.quantity) };
-        });
-      }
-      if (latestEvaluatedAt) {
-        this.inventoryLastEvaluatedAt = latestEvaluatedAt;
-      }
-      if (!silent) {
-        this.pushToast(`Цены инвентаря обновлены (${updatedBySlug.size} поз.).`);
-      }
-    } catch (error) {
-      if (!silent) {
-        this.handleError(error, "refreshInventoryPrices");
-      }
-    } finally {
-      this.inventoryEvaluating = false;
-      this.inventoryPriceProgress = null;
-      if (!this.inventoryScanning && this.pendingInventoryRefreshSlugs.size > 0) {
-        const queued = Array.from(this.pendingInventoryRefreshSlugs);
-        this.pendingInventoryRefreshSlugs.clear();
-        void this.refreshInventoryPrices(true, queued);
-      }
+    if (!silent) {
+      this.pushToast(`В очередь WFM поставлено ${specs.length} предм. инвентаря.`);
     }
   }
 
@@ -1150,7 +1462,6 @@ class AppStore {
 
   removeInventoryItem(slug: string): void {
     this.inventoryItems = this.inventoryItems.filter((it) => it.slug !== slug);
-    this.pendingInventoryRefreshSlugs.delete(slug);
     void this.client.deleteInventoryItem(slug).catch((error) => {
       this.handleError(error, "removeInventoryItem");
     });
@@ -1163,7 +1474,6 @@ class AppStore {
     this.inventoryItems = [];
     this.inventoryUnmatched = [];
     this.inventoryLastEvaluatedAt = null;
-    this.pendingInventoryRefreshSlugs.clear();
     void this.client.clearInventory().catch((error) => {
       this.handleError(error, "clearInventory");
     });
@@ -1277,9 +1587,15 @@ class AppStore {
         max_rank: meta?.max_rank ?? 0,
         market_ask: meta?.market_ask ?? null,
         market_bid: meta?.market_bid ?? null,
+        price_updated_at: meta?.price_updated_at ?? null,
       };
     });
     return this.sortWfmOrders(enriched);
+  }
+
+  async reenrichCachedWfmOrders(): Promise<void> {
+    if (this.wfmOrders.length === 0) return;
+    this.wfmOrders = await this.enrichWfmOrders(this.wfmOrders);
   }
 
   async initWfmSession(): Promise<void> {
@@ -1410,6 +1726,7 @@ class AppStore {
       this.wfmOrders = orders;
       this.wfmUpdatedAt = Math.floor(Date.now() / 1000);
       this.wfmError = null;
+      this.backfillPortfolioIfNeeded(!silent);
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Не удалось загрузить ордера WFM.";
       this.wfmError = msg;

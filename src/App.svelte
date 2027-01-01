@@ -10,6 +10,7 @@
   import RelicsView from "./components/RelicsView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import StatusToastCard from "./components/StatusToastCard.svelte";
+  import WfmQueueStatus from "./components/WfmQueueStatus.svelte";
   import { formatHotkeyLabel, loadStoredJson, openExternalUrl, saveStoredJson } from "./lib/desktop";
   import { MODULE_GROUPS, PRIMARY_MODULES, type TabName } from "./lib/modules";
   import { renderReleaseNotesMarkdown } from "./lib/release-notes";
@@ -52,6 +53,9 @@
 
   function switchTab(id: TabName): void {
     store.activeTab = id;
+    if (id === "portfolio" || id === "daily" || id === "watch") {
+      void store.setActiveQueueScope(id);
+    }
   }
 
   function cycleWfmPresence(): void {
@@ -258,6 +262,7 @@
             Локально · {store.catalogCount} предм.
           {/if}
         </span>
+        <WfmQueueStatus />
       </div>
 
       <div class="spacer"></div>

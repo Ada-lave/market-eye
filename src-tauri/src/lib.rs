@@ -4,9 +4,10 @@ mod db;
 mod inventory;
 mod market;
 mod matcher;
+mod ocr;
+mod queue;
 mod relics;
 mod watchlist;
-mod ocr;
 mod wfm;
 mod wfm_presence;
 
@@ -176,9 +177,11 @@ async fn relic_scan_screen(
 ) -> Result<OcrScanResult, String> {
     let eng = engine.unwrap_or_else(|| "windows".to_string());
     let dump = debug_dump.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || ocr::scan_screen(calibration, &language, &eng, dump))
-        .await
-        .map_err(|err| format!("OCR task failed: {err}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        ocr::scan_screen(calibration, &language, &eng, dump)
+    })
+    .await
+    .map_err(|err| format!("OCR task failed: {err}"))
 }
 
 #[tauri::command]
@@ -190,9 +193,11 @@ async fn inventory_scan_screen(
 ) -> Result<OcrScanResult, String> {
     let eng = engine.unwrap_or_else(|| "windows".to_string());
     let dump = debug_dump.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || ocr::scan_inventory_screen(calibration, &language, &eng, dump))
-        .await
-        .map_err(|err| format!("Inventory OCR task failed: {err}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        ocr::scan_inventory_screen(calibration, &language, &eng, dump)
+    })
+    .await
+    .map_err(|err| format!("Inventory OCR task failed: {err}"))
 }
 
 #[tauri::command]
@@ -243,16 +248,26 @@ fn overlay_show(app: AppHandle, payload: serde_json::Value) -> Result<(), String
         return Err(format!("Предпросмотр {mode} доступен на Windows."));
         #[cfg(windows)]
         {
-            let cal = serde_json::from_value(payload["calibration"].clone()).map_err(|e| e.to_string())?;
+            let cal = serde_json::from_value(payload["calibration"].clone())
+                .map_err(|e| e.to_string())?;
             let (x, y, w, h) = ocr::preview(cal, mode)?;
-            window.set_position(PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
-            window.set_size(tauri::PhysicalSize::new(w, h)).map_err(|e| e.to_string())?;
-            window.set_ignore_cursor_events(true).map_err(|e| e.to_string())?;
-            app.emit_to("overlay", "overlay-payload", payload).map_err(|e| e.to_string())?;
+            window
+                .set_position(PhysicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_size(tauri::PhysicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_ignore_cursor_events(true)
+                .map_err(|e| e.to_string())?;
+            app.emit_to("overlay", "overlay-payload", payload)
+                .map_err(|e| e.to_string())?;
             return window.show().map_err(|e| e.to_string());
         }
     }
-    window.set_size(tauri::LogicalSize::new(980.0, 210.0)).map_err(|e| e.to_string())?;
+    window
+        .set_size(tauri::LogicalSize::new(980.0, 210.0))
+        .map_err(|e| e.to_string())?;
     let position_mode = payload
         .get("position")
         .and_then(|v| v.as_str())
@@ -348,10 +363,29 @@ fn toggle_main_window(app: &AppHandle) {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle_item = MenuItem::with_id(app, "toggle", "Показать / Скрыть", true, None::<&str>)?;
-    let scan_item = MenuItem::with_id(app, "scan", "Сканировать награды реликвий", true, None::<&str>)?;
-    let inv_scan_item = MenuItem::with_id(app, "scan_inventory", "Сканировать инвентарь (киоск)", true, None::<&str>)?;
-    let user_relics_item = MenuItem::with_id(app, "scan_user_relics", "Сканировать мои реликвии", true, None::<&str>)?;
-    let hide_overlay_item = MenuItem::with_id(app, "hide_overlay", "Скрыть оверлей", true, None::<&str>)?;
+    let scan_item = MenuItem::with_id(
+        app,
+        "scan",
+        "Сканировать награды реликвий",
+        true,
+        None::<&str>,
+    )?;
+    let inv_scan_item = MenuItem::with_id(
+        app,
+        "scan_inventory",
+        "Сканировать инвентарь (киоск)",
+        true,
+        None::<&str>,
+    )?;
+    let user_relics_item = MenuItem::with_id(
+        app,
+        "scan_user_relics",
+        "Сканировать мои реликвии",
+        true,
+        None::<&str>,
+    )?;
+    let hide_overlay_item =
+        MenuItem::with_id(app, "hide_overlay", "Скрыть оверлей", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -431,6 +465,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(HotkeyRegistry(Mutex::new(ActiveShortcuts::default())))
         .manage(wfm::Wfm::new(env!("CARGO_PKG_VERSION")))
+        .manage(queue::WfmQueue::new())
         .manage(wfm_presence::WfmPresence::new(env!("CARGO_PKG_VERSION")))
         .manage(watchlist::WatchPollerState::default())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -503,6 +538,11 @@ pub fn run() {
             wfm_presence::wfm_presence_start,
             wfm_presence::wfm_presence_stop,
             wfm_presence::wfm_presence_status,
+            queue::wfm_queue_status,
+            queue::wfm_queue_enqueue,
+            queue::wfm_queue_set_active_scope,
+            queue::wfm_queue_set_paused,
+            queue::wfm_queue_clear,
             catalog::catalog_sync,
             catalog::catalog_search,
             catalog::catalog_lookup,

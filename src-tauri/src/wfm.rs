@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,6 +32,7 @@ pub enum Priority {
 struct Waiter {
     priority: Priority,
     seq: u64,
+    wait_on_cooldown: bool,
     tx: oneshot::Sender<Result<(), WfmError>>,
 }
 
@@ -86,17 +87,43 @@ impl RateLimiter {
         })
     }
 
+    async fn cooldown_remaining_secs(&self) -> u64 {
+        let rate = self.state.lock().await;
+        let now = Instant::now();
+        if rate.cooldown_until > now {
+            let rem = rate.cooldown_until - now;
+            rem.as_secs()
+                .saturating_add(u64::from(rem.subsec_nanos() > 0))
+                .max(1)
+        } else {
+            0
+        }
+    }
+
     async fn acquire(self: &Arc<Self>, priority: Priority) -> Result<(), WfmError> {
+        self.acquire_inner(priority, false).await
+    }
+
+    async fn acquire_patient(self: &Arc<Self>, priority: Priority) -> Result<(), WfmError> {
+        self.acquire_inner(priority, true).await
+    }
+
+    async fn acquire_inner(
+        self: &Arc<Self>,
+        priority: Priority,
+        wait_on_cooldown: bool,
+    ) -> Result<(), WfmError> {
         let rx = {
             let mut rate = self.state.lock().await;
             let now = Instant::now();
-            if rate.cooldown_until > now {
+            if rate.cooldown_until > now && !wait_on_cooldown {
                 let remaining = (rate.cooldown_until - now).as_secs().max(1);
                 return Err(WfmError::RateLimited {
                     retry_after: remaining,
                 });
             }
-            if rate.queue.is_empty() && rate.next_slot <= now {
+            let effective_slot = rate.next_slot.max(rate.cooldown_until);
+            if rate.queue.is_empty() && effective_slot <= now {
                 rate.next_slot = now + self.min_spacing;
                 return Ok(());
             }
@@ -104,7 +131,12 @@ impl RateLimiter {
             let (tx, rx) = oneshot::channel();
             let seq = rate.next_seq;
             rate.next_seq = rate.next_seq.wrapping_add(1);
-            rate.queue.push(Waiter { priority, seq, tx });
+            rate.queue.push(Waiter {
+                priority,
+                seq,
+                wait_on_cooldown,
+                tx,
+            });
 
             if !rate.dispatcher_running {
                 rate.dispatcher_running = true;
@@ -129,13 +161,24 @@ impl RateLimiter {
 
                 if rate.cooldown_until > now {
                     let remaining = (rate.cooldown_until - now).as_secs().max(1);
+                    let mut kept = BinaryHeap::with_capacity(rate.queue.len());
                     while let Some(waiter) = rate.queue.pop() {
-                        let _ = waiter.tx.send(Err(WfmError::RateLimited {
-                            retry_after: remaining,
-                        }));
+                        if waiter.tx.is_closed() {
+                            continue;
+                        }
+                        if waiter.wait_on_cooldown {
+                            kept.push(waiter);
+                        } else {
+                            let _ = waiter.tx.send(Err(WfmError::RateLimited {
+                                retry_after: remaining,
+                            }));
+                        }
                     }
-                    rate.dispatcher_running = false;
-                    return;
+                    rate.queue = kept;
+                    if rate.queue.is_empty() {
+                        rate.dispatcher_running = false;
+                        return;
+                    }
                 }
 
                 // Discard waiters whose callers were already dropped.
@@ -152,7 +195,8 @@ impl RateLimiter {
                     return;
                 }
 
-                if rate.next_slot <= now {
+                let effective_slot = rate.next_slot.max(rate.cooldown_until);
+                if effective_slot <= now {
                     if let Some(waiter) = rate.queue.pop() {
                         rate.next_slot = now + self.min_spacing;
                         let _ = waiter.tx.send(Ok(()));
@@ -160,18 +204,21 @@ impl RateLimiter {
                     continue;
                 }
 
-                rate.next_slot
+                effective_slot
             };
 
             let now = Instant::now();
             if sleep_until > now {
-                tokio::time::sleep(sleep_until - now).await;
+                // Wake periodically so newly applied cooldowns or cancelled waiters are observed promptly.
+                let chunk = (sleep_until - now).min(Duration::from_millis(250));
+                tokio::time::sleep(chunk).await;
             }
         }
     }
 
     async fn apply_cooldown(&self, seconds: u64) {
-        let until = Instant::now() + Duration::from_secs(seconds.max(1));
+        let now = Instant::now();
+        let until = now + Duration::from_secs(seconds.max(1));
         let mut rate = self.state.lock().await;
         if until > rate.cooldown_until {
             rate.cooldown_until = until;
@@ -179,12 +226,21 @@ impl RateLimiter {
         if until > rate.next_slot {
             rate.next_slot = until;
         }
-        let remaining = (rate.cooldown_until - Instant::now()).as_secs().max(1);
+        let remaining = (rate.cooldown_until - now).as_secs().max(1);
+        let mut kept = BinaryHeap::with_capacity(rate.queue.len());
         while let Some(waiter) = rate.queue.pop() {
-            let _ = waiter.tx.send(Err(WfmError::RateLimited {
-                retry_after: remaining,
-            }));
+            if waiter.tx.is_closed() {
+                continue;
+            }
+            if waiter.wait_on_cooldown {
+                kept.push(waiter);
+            } else {
+                let _ = waiter.tx.send(Err(WfmError::RateLimited {
+                    retry_after: remaining,
+                }));
+            }
         }
+        rate.queue = kept;
     }
 }
 
@@ -208,7 +264,8 @@ pub enum WfmError {
 impl Wfm {
     pub fn new(version: &str) -> Self {
         let mut headers = HeaderMap::new();
-        let ua = format!("WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/warframe-eye)");
+        let ua =
+            format!("WarframeEye-Desktop/{version} (+https://github.com/Ada-lave/warframe-eye)");
         if let Ok(value) = HeaderValue::from_str(&ua) {
             headers.insert(USER_AGENT, value);
         }
@@ -243,6 +300,14 @@ impl Wfm {
         self.rate.acquire(priority).await
     }
 
+    async fn acquire_patient_slot(&self, priority: Priority) -> Result<(), WfmError> {
+        self.rate.acquire_patient(priority).await
+    }
+
+    pub async fn cooldown_remaining_secs(&self) -> u64 {
+        self.rate.cooldown_remaining_secs().await
+    }
+
     async fn apply_cooldown(&self, seconds: u64) {
         self.rate.apply_cooldown(seconds).await;
     }
@@ -254,46 +319,52 @@ impl Wfm {
         priority: Priority,
         timeout: Duration,
     ) -> Result<Value, WfmError> {
-        self.acquire_slot(priority).await?;
+        for attempt in 0..2 {
+            self.acquire_patient_slot(priority).await?;
 
-        let response = self
-            .client
-            .get(url)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|err| WfmError::Network {
+            let response = self
+                .client
+                .get(url)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|err| WfmError::Network {
+                    message: err.to_string(),
+                })?;
+
+            let status = response.status();
+            if status.as_u16() == 429 {
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(60)
+                    .clamp(1, 300);
+                self.apply_cooldown(retry_after).await;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(WfmError::RateLimited { retry_after });
+            }
+
+            if !status.is_success() {
+                return Err(WfmError::Status {
+                    status: status.as_u16(),
+                });
+            }
+
+            let body: Value = response.json().await.map_err(|err| WfmError::Network {
                 message: err.to_string(),
             })?;
 
-        let status = response.status();
-        if status.as_u16() == 429 {
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(60)
-                .clamp(1, 300);
-            self.apply_cooldown(retry_after).await;
-            return Err(WfmError::RateLimited { retry_after });
+            if body.get("error").is_some_and(|v| !v.is_null()) {
+                return Err(WfmError::Invalid);
+            }
+
+            return body.get(envelope).cloned().ok_or(WfmError::Invalid);
         }
-
-        if !status.is_success() {
-            return Err(WfmError::Status {
-                status: status.as_u16(),
-            });
-        }
-
-        let body: Value = response.json().await.map_err(|err| WfmError::Network {
-            message: err.to_string(),
-        })?;
-
-        if body.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(WfmError::Invalid);
-        }
-
-        body.get(envelope).cloned().ok_or(WfmError::Invalid)
+        Err(WfmError::RateLimited { retry_after: 60 })
     }
 
     pub async fn fetch_orders(&self, slug: &str, priority: Priority) -> Result<Value, WfmError> {
@@ -324,11 +395,7 @@ impl Wfm {
             .await
     }
 
-    pub async fn fetch_set_items(
-        &self,
-        slug: &str,
-        priority: Priority,
-    ) -> Result<Value, WfmError> {
+    pub async fn fetch_set_items(&self, slug: &str, priority: Priority) -> Result<Value, WfmError> {
         if !is_valid_slug(slug) {
             return Err(WfmError::Invalid);
         }
@@ -394,9 +461,12 @@ impl Wfm {
                 status: status.as_u16(),
             });
         }
-        response.json::<Value>().await.map_err(|err| WfmError::Network {
-            message: err.to_string(),
-        })
+        response
+            .json::<Value>()
+            .await
+            .map_err(|err| WfmError::Network {
+                message: err.to_string(),
+            })
     }
 
     async fn send_authed_once(
@@ -412,8 +482,8 @@ impl Wfm {
 
         let mut req = self.client.request(method, url);
         if use_bearer {
-            let header = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| WfmError::Invalid)?;
+            let header =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| WfmError::Invalid)?;
             req = req.header(AUTHORIZATION, header);
         } else {
             let header =
@@ -555,16 +625,13 @@ fn normalize_jwt(raw: &str) -> Result<String, WfmError> {
             s = rest.trim().trim_matches('"').trim_matches('\'').trim();
         }
     }
-    if s.is_empty()
-        || s.len() > 4096
-        || s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
-    {
+    if s.is_empty() || s.len() > 4096 || s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';') {
         return Err(WfmError::Invalid);
     }
     Ok(s.to_string())
 }
 
-fn is_valid_slug(slug: &str) -> bool {
+pub(crate) fn is_valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 120
         && slug
@@ -774,5 +841,25 @@ mod tests {
             limiter.acquire(Priority::High).await,
             Err(WfmError::RateLimited { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn patient_waiters_survive_cooldown_and_resume() {
+        let limiter = RateLimiter::new(Duration::from_millis(50));
+        limiter.acquire(Priority::High).await.unwrap();
+
+        let lim = Arc::clone(&limiter);
+        let patient = tokio::spawn(async move { lim.acquire_patient(Priority::Low).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        limiter.apply_cooldown(1).await;
+        assert!(limiter.cooldown_remaining_secs().await >= 1);
+
+        // Non-patient call fails immediately during cooldown, while patient waiter succeeds after 1s.
+        assert!(matches!(
+            limiter.acquire(Priority::High).await,
+            Err(WfmError::RateLimited { .. })
+        ));
+        assert!(patient.await.unwrap().is_ok());
     }
 }

@@ -3,11 +3,13 @@
   import { formatDate } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { InventoryItemResponse } from "../lib/types";
+  import { resolveCellPriceState, stabilizeOrderOnHover } from "../lib/wfmQueue";
   import Icon from "./Icon.svelte";
   import PrimeSets from "./PrimeSets.svelte";
   let showSets = $state(false);
   import BulkListing from "./BulkListing.svelte";
   import Pagination from "./Pagination.svelte";
+  import WfmQueueBar from "./WfmQueueBar.svelte";
 
   type FilterMode = "all" | "sell_plat" | "ducats";
   type SortMode = "plat" | "ducats" | "ratio";
@@ -22,6 +24,15 @@
   let manualInput = $state("");
   let page = $state(1);
   let pageSize = $state<number>(saved?.pageSize ?? 25);
+  let frozenSlugs = $state<string[] | null>(null);
+
+  $effect(() => {
+    const scope = showSets ? "sets" : "inventory";
+    void store.setActiveQueueScope(scope);
+    if (!showSets && store.inventoryItems.length > 0) {
+      store.backfillInventoryIfNeeded();
+    }
+  });
 
   function classify(item: InventoryItemResponse): "sell_plat" | "ducats" | "unknown" {
     if (item.platinum === null) return "unknown";
@@ -35,7 +46,7 @@
     return "ducats";
   }
 
-  let visibleItems = $derived.by(() => {
+  let sortedItems = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const filtered = store.inventoryItems.filter((item) => {
       if (filter !== "all" && classify(item) !== filter) return false;
@@ -57,11 +68,16 @@
     });
   });
 
+  let visibleItems = $derived(
+    stabilizeOrderOnHover(sortedItems, (it) => it.slug, frozenSlugs),
+  );
+
   $effect(() => {
     void filter;
     void sortBy;
     void query;
     page = 1;
+    frozenSlugs = null;
   });
 
   let pagedItems = $derived.by(() => {
@@ -181,16 +197,14 @@
       </button>
       <button
         class="sm"
-        disabled={store.inventoryItems.length === 0 || store.inventoryScanning || store.inventoryEvaluating}
+        disabled={store.inventoryItems.length === 0 || store.inventoryScanning || Boolean(store.inventoryPriceProgress)}
         onclick={() => void store.refreshInventoryPrices(false)}
         title="Перезапросить актуальные цены с Warframe Market для текущего списка"
       >
         <Icon name="refresh" size={13} />
         <span>
-          {#if store.inventoryEvaluating && !store.inventoryScanning}
-            {store.inventoryPriceProgress
-              ? `Цены: ${store.inventoryPriceProgress.done}/${store.inventoryPriceProgress.total}`
-              : "Обновление…"}
+          {#if store.inventoryPriceProgress}
+            Цены: {store.inventoryPriceProgress.done}/{store.inventoryPriceProgress.total}
           {:else}
             Обновить цены
           {/if}
@@ -210,6 +224,7 @@
   {#if showSets}
     <PrimeSets />
   {:else}
+  <WfmQueueBar scope="inventory" label="Загрузка цен инвентаря" />
 
   <div class="metrics-strip" style="margin-bottom: 14px;">
     <div class="metric-cell">
@@ -314,7 +329,18 @@
           onclick={() => batch = selection.slice()}>Выставить выбранные ({selection.length})</button>
       </div>
     {/if}
-    <div class="table-box" style="margin-bottom: 14px;">
+    <div
+      class="table-box"
+      style="margin-bottom: 14px;"
+      role="region"
+      aria-label="Таблица инвентаря"
+      onmouseenter={() => {
+        frozenSlugs = sortedItems.map((i) => i.slug);
+      }}
+      onmouseleave={() => {
+        frozenSlugs = null;
+      }}
+    >
       <table>
         <thead>
           <tr>
@@ -330,6 +356,13 @@
           {#each pagedItems as item (item.slug)}
             {@const rec = classify(item)}
             {@const listed = store.wfmSellBySlug.get(item.slug)}
+            {@const isQueued = store.wfmQueuedSlugs.has(item.slug)}
+            {@const cellState = resolveCellPriceState({
+              hasValue: item.platinum !== null,
+              priceSource: item.price_source,
+              priceUpdatedAt: item.price_updated_at,
+              isQueued,
+            })}
             <tr>
               <td>
                 <div class="row wrap" style="gap: 6px;">
@@ -351,11 +384,30 @@
                 {/if}
               </td>
               <td class="num">
-                {#if item.platinum !== null}
-                  <strong>{item.platinum} пл.</strong>
-                  <span class="subtle" style="font-size: 11px; margin-left: 4px;">
-                    {item.price_source}
+                {#if cellState === "loading"}
+                  <span class="cell-skeleton" title="В очереди на загрузку с Warframe Market"></span>
+                {:else if item.platinum !== null}
+                  <span class:stale-val={cellState === "refreshing_stale"}>
+                    <strong>{item.platinum} пл.</strong>
+                    {#if item.price_source === "stats_48h"}
+                      <span
+                        class="tag-48h"
+                        title="Нет продавцов в игре — медиана закрытых сделок за 48ч"
+                      >
+                        48ч
+                      </span>
+                    {/if}
+                    {#if cellState === "refreshing_stale"}
+                      <span
+                        class="mini-spin"
+                        class:paused={store.wfmQueue.paused}
+                        class:warn={store.wfmQueue.cooldown_secs > 0}
+                        title="Обновление устаревшей цены в очереди WFM"
+                      ></span>
+                    {/if}
                   </span>
+                {:else if cellState === "empty_checked"}
+                  <span class="muted" style="font-size: 11px;">Нет сделок</span>
                 {:else}
                   <span class="muted">—</span>
                 {/if}
@@ -364,10 +416,16 @@
                 <strong>{item.ducats}</strong>
               </td>
               <td class="num">
-                {item.plat_per_100_ducats !== null ? item.plat_per_100_ducats : "—"}
+                {#if cellState === "loading"}
+                  <span class="cell-skeleton sm"></span>
+                {:else}
+                  {item.plat_per_100_ducats !== null ? item.plat_per_100_ducats : "—"}
+                {/if}
               </td>
               <td>
-                {#if rec === "sell_plat"}
+                {#if cellState === "loading"}
+                  <span class="cell-skeleton sm"></span>
+                {:else if rec === "sell_plat"}
                   <span class="pill high">Продать за пл.</span>
                 {:else if rec === "ducats"}
                   <span class="pill mid">В дукаты</span>
