@@ -6158,7 +6158,7 @@ dependencies = [
 
 [[package]]
 name = "warframe-eye-desktop"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dbus-secret-service-keyring-store",
  "futures-util",

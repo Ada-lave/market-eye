@@ -1,6 +1,6 @@
 [package]
 name = "warframe-eye-desktop"
-version = "1.0.0"
+version = "1.1.0"
 description = "Warframe Eye — standalone open-source desktop assistant for Warframe Market"
 authors = ["Warframe Eye Contributors"]
 license = "MIT"
